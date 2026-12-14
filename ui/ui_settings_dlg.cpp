@@ -8,6 +8,7 @@
 #include "ui_theme.h"
 #include "ui_fonts.h"
 #include "ui_glyphs.h"
+#include "ui_rename_dlg.h"
 #include <mmsystem.h>
 #include <stdio.h>
 
@@ -33,7 +34,9 @@ enum SettingsHit : int {
     SET_HIT_DISPLAY_MODE,
     SET_HIT_TASKBAR_MONITOR,
     SET_HIT_POLL_INTERVAL,
+    SET_HIT_FOLLOW_INPUT,
     SET_HIT_ANCHOR,
+    SET_HIT_CAPSULE_FIXED,
     SET_HIT_CAPSULE_SLIDER,
     SET_HIT_NUMBERS,
     SET_HIT_BOLD,
@@ -134,7 +137,9 @@ struct SettingsState {
     D2D1_RECT_F rc_alert = {}, rc_step = {}, rc_minus = {}, rc_plus = {};
     D2D1_RECT_F rc_autostart = {};
     D2D1_RECT_F rc_auto_update = {};
+    D2D1_RECT_F rc_follow_input = {};
     D2D1_RECT_F rc_anchor = {};
+    D2D1_RECT_F rc_fixed = {};
     D2D1_RECT_F rc_slider = {};
     D2D1_RECT_F rc_display_mode = {};
     D2D1_RECT_F rc_taskbar_monitor = {};
@@ -216,6 +221,11 @@ static void LayoutSettings(SettingsState &s, float max_logical_h = 0.0f) {
     float mode_y = gen_y + row_h * 2.0f;
     s.rc_autostart = MakeRect(card_l + 4, gen_y + 2, card_r - 4, gen_y + row_h - 2);
     s.rc_auto_update = MakeRect(card_l + 4, gen_y + row_h + 2, card_r - 4, mode_y - 2);
+    s.rc_follow_input = {};
+    if (!s.id[0]) {
+        s.rc_follow_input = MakeRect(card_l + 4, mode_y + 2, card_r - 4, mode_y + row_h - 2);
+        mode_y += row_h;
+    }
     s.rc_gen_card = MakeRect(card_l, y, card_r, (s.id[0] ? gen_y : mode_y) + 2);
     mode_y = s.rc_gen_card.bottom + (compact ? 8 : 12);
     s.rc_display_mode = MakeRect(card_l + 4, mode_y + 3, card_r - 4, mode_y + theme_h - 3);
@@ -226,12 +236,14 @@ static void LayoutSettings(SettingsState &s, float max_logical_h = 0.0f) {
     const float top = mode_y + theme_h + 2;
     const float radius_h = option_h * s.background_pos;
     const float digits_h = (small + option_h) * s.numbers_pos;
-    const float height = dropdown * 2 + small * 2 + digits_h + slider + 2 * radius_h;
+    const float height = dropdown * 2 + row_h + small * 2 + digits_h + slider + 2 * radius_h;
     s.rc_details = MakeRect(16, top, w - 16, top + height * s.expanded);
     auto detail = [&](float y0, float h) { return MakeRect(19, y0 + 3, w - 19, y0 + h - 3); };
     s.rc_taskbar_monitor = detail(top, dropdown);
     s.rc_anchor = detail(top + dropdown, dropdown);
-    const float sy = top + dropdown * 2;
+    const float fixed_y = top + dropdown * 2;
+    s.rc_fixed = MakeRect(19, fixed_y + 1, w - 19, fixed_y + row_h - 1);
+    const float sy = fixed_y + row_h;
     s.rc_slider = MakeRect(22, sy, w - 22, sy + slider);
     s.rc_numbers = detail(sy + slider, small);
     s.rc_bold = detail(sy + slider + small, small);
@@ -898,14 +910,49 @@ static void ShowTaskbarMonitorDropdown(SettingsState &s) {
     }
 }
 
+static const wchar_t *FollowLabel(unsigned mode) {
+    switch (mode) {
+        case OCTANS_FOLLOW_MOUSE: return Tr(STR_KIND_MOUSE);
+        case OCTANS_FOLLOW_KEYBOARD: return Tr(STR_KIND_KEYBOARD);
+        case OCTANS_FOLLOW_MOUSE | OCTANS_FOLLOW_KEYBOARD: return Tr(STR_FOLLOW_BOTH);
+        default: return Tr(STR_FOLLOW_OFF);
+    }
+}
+
+static void ShowFollowDropdown(SettingsState &s) {
+    if (s.id[0]) return;
+    DropdownItem items[4] = {};
+    for (unsigned mode = 0; mode < ARRAYSIZE(items); ++mode) {
+        wcsncpy(items[mode].label, FollowLabel(mode), ARRAYSIZE(items[mode].label) - 1);
+        items[mode].selected = GetState().follow_mask == mode;
+    }
+    s.open_dropdown_hit = SET_HIT_FOLLOW_INPUT;
+    bool outside = false;
+    int chosen = ShowSettingsDropdown(s, s.rc_follow_input, items, ARRAYSIZE(items), &outside);
+    if (chosen >= 0) ActionSetFollowMode(static_cast<unsigned>(chosen));
+    if (outside && chosen < 0) {
+        DismissSettings(s);
+    } else if (!s.done && s.hwnd) {
+        SetForegroundWindow(s.hwnd);
+        SetActiveWindow(s.hwnd);
+        RepaintSettings(s);
+    }
+}
+
 static void ShowPollIntervalDropdown(SettingsState &s) {
     static const int intervals[] = {15, 30, 60, 120, 300};
-    DropdownItem items[ARRAYSIZE(intervals)] = {};
+    DropdownItem items[ARRAYSIZE(intervals) + 1] = {};
     for (size_t i = 0; i < ARRAYSIZE(intervals); ++i) {
         _snwprintf(items[i].label, ARRAYSIZE(items[i].label) - 1,
                    Tr(STR_POLL_INTERVAL_FMT), intervals[i]);
         items[i].selected = (s.id[0] || !HasCustomField(DISP_POLL)) && s.prefs.poll_interval_seconds == intervals[i];
     }
+    auto &custom = items[ARRAYSIZE(intervals)];
+    wcsncpy(custom.label, Tr(STR_POLL_CUSTOM), ARRAYSIZE(custom.label) - 1);
+    const int selected_seconds = s.prefs.poll_interval_seconds;
+    custom.selected = (s.id[0] || !HasCustomField(DISP_POLL)) &&
+        selected_seconds != 15 && selected_seconds != 30 && selected_seconds != 60 &&
+        selected_seconds != 120 && selected_seconds != 300;
 
     s.open_dropdown_hit = SET_HIT_POLL_INTERVAL;
     bool outside = false;
@@ -914,6 +961,17 @@ static void ShowPollIntervalDropdown(SettingsState &s) {
     if (chosen >= 0 && static_cast<size_t>(chosen) < ARRAYSIZE(intervals)) {
         ActionSetPollIntervalSeconds(intervals[chosen], s.id);
         s.prefs = DisplayFor(s.id);
+    } else if (chosen == static_cast<int>(ARRAYSIZE(intervals))) {
+        const int current = s.id[0] ? DisplayFor(s.id).poll_interval_seconds : GetState().poll_interval_seconds;
+        s.ready_for_dismiss = false;
+        EnableWindow(s.hwnd, FALSE);
+        const int seconds = ShowPollSecondsDialog(s.hwnd, DeviceDark(s.id), current);
+        EnableWindow(s.hwnd, TRUE);
+        s.ready_for_dismiss = true;
+        if (seconds) {
+            ActionSetPollIntervalSeconds(seconds, s.id);
+            s.prefs = DisplayFor(s.id);
+        }
     }
     if (outside && chosen < 0) {
         DismissSettings(s);
@@ -1329,7 +1387,6 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                 b->SetColor(div_col);
                 rt->DrawLine(MakePt(s.rc_gen_card.left + 12.0f, mid_y), MakePt(s.rc_gen_card.right - 12.0f, mid_y), b.Get(), 1.0f);
                 draw_switch_row(s.rc_auto_update, SET_HIT_AUTO_UPDATE, Tr(STR_AUTO_UPDATE), Tr(STR_AUTO_UPDATE_DESC), s.upd_pos);
-
             }
             auto draw_dropdown_row = [&](const D2D1_RECT_F &r, int hit, const wchar_t *title, const wchar_t *value) {
                 bool is_open = (s.open_dropdown_hit == hit);
@@ -1359,6 +1416,15 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                 rt->DrawLine(MakePt(arrow_x - 3.8f, arrow_y - 1.8f * dir), MakePt(arrow_x, arrow_y + 2.0f * dir), b.Get(), 1.35f, s.round_stroke.Get());
                 rt->DrawLine(MakePt(arrow_x, arrow_y + 2.0f * dir), MakePt(arrow_x + 3.8f, arrow_y - 1.8f * dir), b.Get(), 1.35f, s.round_stroke.Get());
             };
+
+            if (!s.id[0]) {
+                const float follow_divider = (s.rc_auto_update.bottom + s.rc_follow_input.top) * 0.5f;
+                b->SetColor(div_col);
+                rt->DrawLine(MakePt(s.rc_gen_card.left + 12.0f, follow_divider),
+                             MakePt(s.rc_gen_card.right - 12.0f, follow_divider), b.Get(), 1.0f);
+                draw_dropdown_row(s.rc_follow_input, SET_HIT_FOLLOW_INPUT,
+                                  Tr(STR_FOLLOW_INPUT), FollowLabel(st.follow_mask));
+            }
 
             if (s.nebula_pos > 0) {
                 float bottom = s.rc_autostart.top - 2;
@@ -1411,6 +1477,13 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                 line(s.rc_anchor.top - 3);
                 draw_dropdown_row(s.rc_anchor, SET_HIT_ANCHOR, Tr(STR_CAPSULE_ANCHOR),
                                   Tr(kAnchorNames[s.prefs.capsule_anchor]));
+                line(s.rc_fixed.top - 3);
+                draw_switch_row(s.rc_fixed, SET_HIT_CAPSULE_FIXED, Tr(STR_CAPSULE_FIXED),
+                                Tr(STR_CAPSULE_FIXED_DESC), s.fixed_pos);
+                if (s.keyboard_focus && s.focused_hit == SET_HIT_CAPSULE_FIXED) {
+                    b->SetColor(accent);
+                    rt->DrawRoundedRectangle(MakeRoundedRect(s.rc_fixed, 7, 7), b.Get(), 1.0f);
+                }
                 auto draw_slider = [&](const D2D1_RECT_F &r, int hit, float left, float fraction, const wchar_t *text) {
                     rt->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
                     if (s.keyboard_focus && s.focused_hit == hit) {
@@ -1664,12 +1737,14 @@ static int HitTestSettings(const SettingsState &s, float dx, float dy) {
     if (!s.id[0]) {
         if (PtInS(s.rc_autostart, dx, dy)) return SET_HIT_AUTOSTART;
         if (PtInS(s.rc_auto_update, dx, dy)) return SET_HIT_AUTO_UPDATE;
+        if (PtInS(s.rc_follow_input, dx, dy)) return SET_HIT_FOLLOW_INPUT;
     }
     if (PtInS(s.rc_mode_track, dx, dy)) return SET_HIT_DISPLAY_MODE;
     if (PtInS(s.rc_poll_interval, dx, dy)) return SET_HIT_POLL_INTERVAL;
     if (s.prefs.display_mode != DISPLAY_MODE_TRAY_ONLY && PtInS(s.rc_details, dx, dy)) {
         if (PtInS(s.rc_taskbar_monitor, dx, dy)) return SET_HIT_TASKBAR_MONITOR;
         if (PtInS(s.rc_anchor, dx, dy)) return SET_HIT_ANCHOR;
+        if (PtInS(s.rc_fixed, dx, dy)) return SET_HIT_CAPSULE_FIXED;
         if (s.prefs.capsule_anchor == ANCHOR_CUSTOM && PtInS(s.rc_slider, dx, dy) && dx <= SliderRight(s) + 8 &&
             GetTaskbarTravel(s.prefs.capsule_position, s.id).last) return SET_HIT_CAPSULE_SLIDER;
         if (PtInS(s.rc_numbers, dx, dy)) return SET_HIT_NUMBERS;
@@ -1757,6 +1832,13 @@ static void ShowAppearanceDropdown(SettingsState &s, int hit) {
         StartSettingsAnim(s);
     }
     RepaintSettings(s);
+}
+
+static void ToggleFixedPosition(SettingsState &s) {
+    if (s.id[0] || s.prefs.display_mode == DISPLAY_MODE_TRAY_ONLY) return;
+    s.prefs.capsule_anchor = s.prefs.capsule_anchor == ANCHOR_CUSTOM ? ANCHOR_AUTO : ANCHOR_CUSTOM;
+    ApplyDisplay(s.id, s.prefs, DISP_POSITION);
+    StartSettingsAnim(s);
 }
 
 static void ToggleCapsuleOption(SettingsState &s, int hit) {
@@ -2065,6 +2147,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     ShowTaskbarMonitorDropdown(*s);
                 } else if (hz == SET_HIT_POLL_INTERVAL) {
                     ShowPollIntervalDropdown(*s);
+                } else if (hz == SET_HIT_FOLLOW_INPUT) {
+                    ShowFollowDropdown(*s);
+                } else if (hz == SET_HIT_CAPSULE_FIXED) {
+                    ToggleFixedPosition(*s);
                 } else if (hz == SET_HIT_ANCHOR || hz == SET_HIT_NEBULA) {
                     ShowAppearanceDropdown(*s, hz);
                 } else if (hz == SET_HIT_NUMBERS || hz == SET_HIT_BOLD || hz == SET_HIT_BACKGROUND) {
@@ -2095,16 +2181,25 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     s->focused_hit = s->id[0] ? SET_HIT_ALERT : SET_HIT_THEME_AUTO + static_cast<int>(s->prefs.theme_mode);
                 } else if (s->focused_hit == SET_HIT_ALERT ||
                            (s->focused_hit >= SET_HIT_THEME_AUTO && s->focused_hit <= SET_HIT_THEME_DARK)) {
-                    s->focused_hit = UsesNebula(s->id) ? SET_HIT_NEBULA : SET_HIT_DISPLAY_MODE;
+                    s->focused_hit = UsesNebula(s->id) ? SET_HIT_NEBULA :
+                        (s->id[0] ? SET_HIT_DISPLAY_MODE : SET_HIT_AUTOSTART);
                 } else if (s->focused_hit == SET_HIT_NEBULA) {
+                    s->focused_hit = s->id[0] ? SET_HIT_DISPLAY_MODE : SET_HIT_AUTOSTART;
+                } else if (s->focused_hit == SET_HIT_AUTOSTART) {
+                    s->focused_hit = SET_HIT_AUTO_UPDATE;
+                } else if (s->focused_hit == SET_HIT_AUTO_UPDATE) {
+                    s->focused_hit = SET_HIT_FOLLOW_INPUT;
+                } else if (s->focused_hit == SET_HIT_FOLLOW_INPUT) {
                     s->focused_hit = SET_HIT_DISPLAY_MODE;
                 } else if (s->focused_hit == SET_HIT_DISPLAY_MODE && has_mon) {
                     s->focused_hit = SET_HIT_TASKBAR_MONITOR;
                 } else if (s->focused_hit == SET_HIT_TASKBAR_MONITOR) {
                     s->focused_hit = SET_HIT_ANCHOR;
-                } else if (s->focused_hit == SET_HIT_ANCHOR && s->prefs.capsule_anchor == ANCHOR_CUSTOM) {
+                } else if (s->focused_hit == SET_HIT_ANCHOR) {
+                    s->focused_hit = SET_HIT_CAPSULE_FIXED;
+                } else if (s->focused_hit == SET_HIT_CAPSULE_FIXED && s->prefs.capsule_anchor == ANCHOR_CUSTOM) {
                     s->focused_hit = SET_HIT_CAPSULE_SLIDER;
-                } else if (s->focused_hit == SET_HIT_ANCHOR || s->focused_hit == SET_HIT_CAPSULE_SLIDER) {
+                } else if (s->focused_hit == SET_HIT_CAPSULE_FIXED || s->focused_hit == SET_HIT_CAPSULE_SLIDER) {
                     s->focused_hit = SET_HIT_NUMBERS;
                 } else if (s->focused_hit == SET_HIT_NUMBERS && s->prefs.capsule_numbers) {
                     s->focused_hit = SET_HIT_BOLD;
@@ -2174,6 +2269,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     ToggleCapsuleOption(*s, s->focused_hit);
                     return 0;
                 }
+                if (s->focused_hit == SET_HIT_CAPSULE_FIXED) {
+                    ToggleFixedPosition(*s);
+                    return 0;
+                }
                 if (s->focused_hit == SET_HIT_ANCHOR || s->focused_hit == SET_HIT_NEBULA) {
                     ShowAppearanceDropdown(*s, s->focused_hit);
                     return 0;
@@ -2192,6 +2291,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
                 if (s->focused_hit == SET_HIT_POLL_INTERVAL) {
                     ShowPollIntervalDropdown(*s);
+                    return 0;
+                }
+                if (s->focused_hit == SET_HIT_FOLLOW_INPUT) {
+                    ShowFollowDropdown(*s);
                     return 0;
                 }
                 if (s->focused_hit >= SET_HIT_AGENT && s->focused_hit <= SET_HIT_FEEDBACK) {

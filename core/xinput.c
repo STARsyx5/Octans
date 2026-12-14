@@ -7,6 +7,7 @@
 #include "octans_textbuf.h"
 
 #include <string.h>
+#include <stdio.h>
 #include <xinput.h>
 
 #define COBJMACROS
@@ -162,10 +163,21 @@ int octans_xinput_map_battery(uint8_t type, uint8_t level, int *out_pct, int *ou
 }
 
 size_t octans_xinput_enumerate(octans_xinput_battery_t *out, size_t max_count) {
-    return octans_xinput_enumerate_except(out, max_count, 0);
+    return octans_xinput_enumerate_except_selected(out, max_count, 0, NULL, NULL);
 }
 
 size_t octans_xinput_enumerate_except(octans_xinput_battery_t *out, size_t max_count, unsigned skip_slots) {
+    return octans_xinput_enumerate_except_selected(out, max_count, skip_slots, NULL, NULL);
+}
+
+size_t octans_xinput_enumerate_selected(octans_xinput_battery_t *out, size_t max_count,
+                                        octans_select_fn selected, void *ctx) {
+    return octans_xinput_enumerate_except_selected(out, max_count, 0, selected, ctx);
+}
+
+size_t octans_xinput_enumerate_except_selected(octans_xinput_battery_t *out, size_t max_count,
+                                               unsigned skip_slots,
+                                               octans_select_fn selected, void *ctx) {
     if (!out || max_count == 0) return 0;
 
     HMODULE mod = LoadLibraryW(L"xinput1_4.dll");
@@ -186,6 +198,9 @@ size_t octans_xinput_enumerate_except(octans_xinput_battery_t *out, size_t max_c
     size_t count = 0;
     for (DWORD slot = 0; slot < OCTANS_MAX_XINPUT_SLOTS && count < max_count; ++slot) {
         if (skip_slots & (1u << slot)) continue;
+        char id[64];
+        snprintf(id, sizeof(id), "xinput:slot%u", (unsigned)slot);
+        if (selected && !selected(ctx, id)) continue;
         octans_xinput_batt_info_t bi;
         memset(&bi, 0, sizeof(bi));
         if (u.fn(slot, OCTANS_XINPUT_BATTERY_DEVTYPE_GAMEPAD, &bi) != ERROR_SUCCESS) {

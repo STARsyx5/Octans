@@ -81,12 +81,17 @@ int octans_proto_razer_race_finish(const octans_razer_race_capture_t *capture, i
 
 void octans_proto_build_sinowealth(uint8_t page, uint8_t cmd, uint8_t out65[65]);
 int octans_proto_parse_sinowealth(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
+void octans_proto_build_oyrein(int wired, uint8_t out65[65]);
+int octans_proto_parse_oyrein(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
 
 void octans_proto_build_compx(uint8_t cmd, uint8_t out17[17]);
 int octans_proto_parse_compx(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
 int octans_proto_parse_compx_link(const uint8_t *buf, size_t len, int *out_online);
 
 void octans_proto_build_atk_54l15(uint8_t out64[64]);
+int octans_proto_parse_scyrox_card(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
+int octans_proto_parse_vgn_kc2_link(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
+int octans_proto_parse_vgn_kc2_battery(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
 int octans_proto_parse_atk_54l15(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
 void octans_proto_build_atk_phantom(uint8_t cmd, uint8_t out64[64]);
 int octans_proto_parse_atk_phantom_battery(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
@@ -481,6 +486,7 @@ int octans_proto_parse_leadjoy_xeno(const uint8_t *buf, size_t len, octans_proto
 
 /** Check whether a proto_entry_t matches an enumerated HID interface. */
 int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *info);
+const proto_entry_t *octans_proto_preferred_mouse(const octans_hid_info_t *info);
 
 /** Exact USB IDs whose vendor protocol is incompatible with generic probes. */
 int octans_proto_skip_generic(uint16_t vid, uint16_t pid);

@@ -71,6 +71,8 @@ int octans_apple_unit_pid_is_ambiguous(const octans_apple_unit_t *units,
  * background scanning happens on machines without an Apple audio device.
  */
 size_t octans_airpods_poll(octans_proto_reading_t *out, size_t max_count, uint64_t now_ms);
+size_t octans_airpods_poll_selected(octans_proto_reading_t *out, size_t max_count, uint64_t now_ms,
+                                    octans_select_fn selected, void *ctx);
 
 #ifdef __cplusplus
 }

@@ -458,13 +458,25 @@ static void format_mac(uint64_t addr, char out[16]) {
 }
 
 size_t octans_airpods_poll(octans_proto_reading_t *out, size_t max_count, uint64_t now_ms) {
+    return octans_airpods_poll_selected(out, max_count, now_ms, NULL, NULL);
+}
+
+size_t octans_airpods_poll_selected(octans_proto_reading_t *out, size_t max_count, uint64_t now_ms,
+                                    octans_select_fn selected, void *ctx) {
     if (!out || max_count == 0u) return 0;
 
     octans_apple_unit_t units[OCTANS_MAX_APPLE_UNITS];
     const size_t unit_count = octans_apple_enumerate_units(units, OCTANS_MAX_APPLE_UNITS);
     size_t connected_units = 0u;
+    int wanted[OCTANS_MAX_APPLE_UNITS] = {0};
     for (size_t i = 0; i < unit_count; ++i) {
-        if (units[i].connected) ++connected_units;
+        if (!units[i].connected) continue;
+        char id[64], mac[16];
+        format_mac(units[i].addr, mac);
+        if (units[i].addr) snprintf(id, sizeof(id), "bt:%s", mac);
+        else snprintf(id, sizeof(id), "apple:%04x", (unsigned)units[i].pid);
+        wanted[i] = !selected || selected(ctx, id);
+        if (wanted[i]) ++connected_units;
     }
     if (octans_hid_paused()) return 0;
     if (connected_units == 0u) {
@@ -501,7 +513,7 @@ size_t octans_airpods_poll(octans_proto_reading_t *out, size_t max_count, uint64
 
     for (size_t i = 0; i < unit_count && produced < max_count; ++i) {
         const octans_apple_unit_t *u = &units[i];
-        if (!u->connected) continue;
+        if (!wanted[i]) continue;
         if (octans_apple_unit_pid_is_ambiguous(units, unit_count, u->pid)) continue;
 
         int pid_taken = 0;

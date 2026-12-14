@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OCTANS_MAX_HID_IFACES 128
+#define OCTANS_MAX_HID_IFACES 384
 
 typedef struct octans_hid_info {
     wchar_t path[512];

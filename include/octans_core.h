@@ -18,6 +18,17 @@ extern "C" {
 #define OCTANS_MIN_POLL_INTERVAL_MS 15000u
 #define OCTANS_MAX_POLL_INTERVAL_MS 300000u
 
+static inline int octans_parse_poll_seconds(const wchar_t *text) {
+    if (!text || !*text) return 0;
+    unsigned seconds = 0;
+    while (*text) {
+        if (*text < L'0' || *text > L'9') return 0;
+        seconds = seconds * 10u + (unsigned)(*text++ - L'0');
+        if (seconds > OCTANS_MAX_POLL_INTERVAL_MS / 1000u) return 0;
+    }
+    return seconds >= OCTANS_MIN_POLL_INTERVAL_MS / 1000u ? (int)seconds : 0;
+}
+
 /** Standard backend error codes (0 = success, negative = failure). */
 enum {
     OCTANS_OK = 0,
@@ -80,6 +91,11 @@ int octans_engine_poll(octans_engine_t *eng, int force_rescan);
 
 /** Run an automatic poll, even when re-enumerating after startup or hotplug. */
 int octans_engine_poll_background(octans_engine_t *eng, int force_rescan);
+int octans_engine_poll_waking(octans_engine_t *eng);
+int octans_engine_note_input(octans_engine_t *eng, uint64_t key, octans_device_kind_t kind, char id[64]);
+void octans_engine_enable_input(octans_engine_t *eng);
+int octans_engine_set_display(octans_engine_t *eng, const octans_display_scope_t *scope);
+void octans_engine_sync_display(octans_engine_t *eng);
 
 /* Service the tray's Barracuda transactions between regular scans, on the polling thread. */
 uint32_t octans_engine_barracuda_wait(const octans_engine_t *eng, uint32_t normal_wait_ms);

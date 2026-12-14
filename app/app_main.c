@@ -31,7 +31,7 @@
 #define TIMER_RESUME_DEBOUNCE  2
 #define TIMER_SMOKE_EXIT       3
 
-enum { RESCAN_BACKGROUND = 1, RESCAN_MANUAL = 2, RESCAN_UI = 4 };
+enum { RESCAN_BACKGROUND = 1, RESCAN_MANUAL = 2, RESCAN_UI = 4, RESCAN_WAKE = 8 };
 
 typedef struct pending_alias_cmd {
     char id[64];
@@ -177,6 +177,20 @@ static void ui_op_request_refresh(void *ctx) {
 
 static void ui_op_request_background_refresh(void *ctx) {
     request_rescan((octans_app_t *)ctx, RESCAN_UI);
+}
+
+static void ui_op_input(void *ctx, uint64_t key, octans_device_kind_t kind, char id[64]) {
+    octans_app_t *app = (octans_app_t *)ctx;
+    if (octans_engine_note_input(app->eng, key, kind, id))
+        request_rescan(app, kind == OCTANS_DEV_MOUSE ? RESCAN_WAKE : RESCAN_BACKGROUND);
+}
+
+static void ui_op_display(void *ctx, const octans_display_scope_t *scope) {
+    octans_app_t *app = (octans_app_t *)ctx;
+    int change = octans_engine_set_display(app->eng, scope);
+    if (!app->wake_event) return;
+    if (change > 0) request_rescan(app, RESCAN_BACKGROUND);
+    if (change < 0) SetEvent(app->wake_event);
 }
 
 static int ui_op_set_pinned_device(void *ctx, const char *device_id) {
@@ -402,7 +416,11 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
 
     octans_engine_reload_intervals(app->eng, GetTickCount64());
     /* Initial discovery + telemetry poll */
-    if (!octans_hid_paused()) octans_engine_poll_background(app->eng, 1);
+    LONG initial = InterlockedExchange(&app->rescan_requests, 0);
+    int first_status = initial & RESCAN_MANUAL ? octans_engine_poll(app->eng, 1)
+                                               : octans_engine_poll_background(app->eng, 1);
+    if (!octans_hid_paused() && first_status == OCTANS_ERR_TIMEOUT)
+        request_rescan(app, initial | RESCAN_BACKGROUND);
 
     /* If the cold scan found nothing at all, one automatic retry is cheaper
      * than making the user press refresh. The regular poll handles the
@@ -418,7 +436,8 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
     }
 
     octans_poll_schedule_init(&app->poll_sched, GetTickCount64(), app->poll_sched.interval_ms);
-    app->poll_sched.next_poll_ms = octans_engine_next_poll(app->eng, app->poll_sched.next_poll_ms);
+    if (!octans_hid_paused())
+        app->poll_sched.next_poll_ms = octans_engine_next_poll(app->eng, app->poll_sched.next_poll_ms);
     while (!InterlockedCompareExchange(&app->quit_flag, 0, 0)) {
         const uint64_t now_ms = GetTickCount64();
         const DWORD normal_wait_ms = octans_poll_schedule_wait_ms(&app->poll_sched, now_ms);
@@ -429,6 +448,7 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
             break;
         }
 
+        octans_engine_sync_display(app->eng);
         flush_pending_commands_on_worker(app);
         if (octans_hid_paused()) continue;
         run_pending_diagnostics(app);
@@ -452,12 +472,28 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
                 requests &= ~RESCAN_UI;
             }
         }
+        if (requests == RESCAN_WAKE && !reload && GetTickCount64() < app->poll_sched.next_poll_ms) {
+            int status = octans_engine_poll_waking(app->eng);
+            if (status == OCTANS_OK) continue;
+            if (status == OCTANS_ERR_TIMEOUT) {
+                request_rescan(app, RESCAN_WAKE);
+                continue;
+            }
+        }
         if (GetTickCount64() >= app->poll_sched.next_poll_ms || requests || reload) {
-            int rc = (requests & RESCAN_MANUAL) ? octans_engine_poll(app->eng, 1)
-                                                : octans_engine_poll_background(app->eng, requests || reload);
+            int status;
+            if (requests & RESCAN_MANUAL) {
+                status = octans_engine_poll(app->eng, 1);
+            } else {
+                status = octans_engine_poll_background(app->eng, (requests & ~RESCAN_WAKE) || reload);
+            }
+            if (status == OCTANS_ERR_TIMEOUT) {
+                request_rescan(app, requests ? requests : RESCAN_BACKGROUND);
+                continue;
+            }
             octans_poll_schedule_mark_polled(&app->poll_sched, GetTickCount64());
             /* Never spin on an expired device deadline after a timeout or suspend. */
-            if (rc == OCTANS_OK)
+            if (status == OCTANS_OK)
                 app->poll_sched.next_poll_ms = octans_engine_next_poll(app->eng, app->poll_sched.next_poll_ms);
         } else if (wait_rc == WAIT_TIMEOUT) {
             octans_engine_service_barracuda(app->eng);
@@ -570,6 +606,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show) {
 
     memset(&g_app, 0, sizeof(g_app));
     InitializeSRWLock(&g_app.cmd_lock);
+    InitializeSRWLock(&g_app.power_lock);
     g_app.silent_mode = has_arg_flag(cmdline, L"--silent") ||
                         has_arg_flag(cmdline, L"--autostart");
     g_app.smoke_ms = parse_smoke_ms(cmdline);
@@ -648,6 +685,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show) {
         if (mutex) CloseHandle(mutex);
         return 2;
     }
+
+    if (octans_ui_watch_input(ui_op_input)) octans_engine_enable_input(g_app.eng);
+    octans_ui_watch_display(ui_op_display);
 
     static const wchar_t *kCtrlClass = L"OctansAppCtrlWnd";
     WNDCLASSEXW wc;

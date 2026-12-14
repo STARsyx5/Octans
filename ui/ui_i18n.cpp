@@ -272,6 +272,11 @@ static const wchar_t * const kStrings[STR_COUNT][UI_LANG_COUNT] = {
     { L"\u81ea\u52a8\u68c0\u67e5\u66f4\u65b0", L"\u81ea\u52d5\u6aa2\u67e5\u66f4\u65b0", L"Auto-check updates", L"\u81ea\u52d5\u30a2\u30c3\u30d7\u30c7\u30fc\u30c8\u78ba\u8a8d", L"\uc790\ub3d9 \uc5c5\ub370\uc774\ud2b8 \ud655\uc778", L"Проверять версии" },
     /* STR_AUTO_UPDATE_DESC */
     { L"每日检查，不自动下载", L"每日檢查，不自動下載", L"Daily check, no downloads", L"毎日確認・自動取得なし", L"매일 확인 · 자동 다운로드 안 함", L"Ежедневно без загрузки" },
+    /* STR_FOLLOW_INPUT / OFF / BOTH / LAST_READING */
+    { L"\u81ea\u52a8\u8ddf\u968f\u5f53\u524d\u8bbe\u5907", L"\u81ea\u52d5\u8ddf\u96a8\u76ee\u524d\u88dd\u7f6e", L"Follow active device", L"\u4f7f\u7528\u4e2d\u306e\u6a5f\u5668\u306b\u5207\u66ff", L"\uc0ac\uc6a9 \uc911\uc778 \uc7a5\uce58 \ud45c\uc2dc", L"\u0410\u043a\u0442\u0438\u0432\u043d\u043e\u0435 \u0443\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u043e" },
+    { L"\u5173\u95ed\uff08\u624b\u52a8\u56fa\u5b9a\uff09", L"\u95dc\u9589\uff08\u624b\u52d5\u91d8\u9078\uff09", L"Off (manual pins)", L"\u30aa\u30d5\uff08\u624b\u52d5\u56fa\u5b9a\uff09", L"\ub044\uae30 (\uc218\ub3d9 \uace0\uc815)", L"\u0412\u044b\u043a\u043b. (\u0432\u0440\u0443\u0447\u043d\u0443\u044e)" },
+    { L"\u9f20\u6807\u548c\u952e\u76d8", L"\u6ed1\u9f20\u548c\u9375\u76e4", L"Mouse and keyboard", L"\u30de\u30a6\u30b9\u3068\u30ad\u30fc\u30dc\u30fc\u30c9", L"\ub9c8\uc6b0\uc2a4 \ubc0f \ud0a4\ubcf4\ub4dc", L"\u041c\u044b\u0448\u044c \u0438 \u043a\u043b\u0430\u0432\u0438\u0430\u0442\u0443\u0440\u0430" },
+    { L"\u4e0a\u6b21\u8bfb\u53d6", L"\u4e0a\u6b21\u8b80\u53d6", L"Last reading", L"\u524d\u56de\u306e\u53d6\u5f97\u5024", L"\ub9c8\uc9c0\ub9c9 \uce21\uc815\uac12", L"\u041f\u043e\u0441\u043b\u0435\u0434\u043d\u0435\u0435 \u043f\u043e\u043a\u0430\u0437\u0430\u043d\u0438\u0435" },
     /* STR_TASKBAR_BATTERY */
     { L"\u663e\u793a\u4f4d\u7f6e", L"\u986f\u793a\u4f4d\u7f6e", L"Display location", L"\u8868\u793a\u4f4d\u7f6e", L"\ud45c\uc2dc \uc704\uce58", L"\u0420\u0430\u0441\u043f\u043e\u043b\u043e\u0436\u0435\u043d\u0438\u0435" },
     /* STR_TASKBAR_MONITOR */
@@ -286,6 +291,12 @@ static const wchar_t * const kStrings[STR_COUNT][UI_LANG_COUNT] = {
     { L"\u7535\u91cf\u8f6e\u8be2\u95f4\u9694", L"\u96fb\u91cf\u8f2a\u8a62\u9593\u9694", L"Battery polling interval", L"\u30d0\u30c3\u30c6\u30ea\u30fc\u306e\u8aad\u307f\u53d6\u308a\u9593\u9694", L"\ubc30\ud130\ub9ac \ud3f4\ub9c1 \uac04\uaca9", L"\u0418\u043d\u0442\u0435\u0440\u0432\u0430\u043b \u043e\u043f\u0440\u043e\u0441\u0430 \u0431\u0430\u0442\u0430\u0440\u0435\u0438" },
     /* STR_POLL_INTERVAL_FMT */
     { L"%d \u79d2", L"%d \u79d2", L"%d sec", L"%d\u79d2", L"%d\ucd08", L"%d \u0441" },
+    /* STR_POLL_CUSTOM / RANGE */
+    { L"自定义时长…", L"自訂時間…", L"Custom interval…", L"カスタム…", L"직접 입력…", L"Другой интервал…" },
+    { L"请输入 15 至 300 之间的整数，单位为秒", L"請輸入 15 至 300 之間的整數，單位為秒", L"Enter a whole number from 15 to 300 seconds", L"15～300 秒の整数を入力してください", L"15~300초 사이의 정수를 입력하세요", L"Введите целое число от 15 до 300 секунд" },
+    /* STR_CAPSULE_FIXED / FIXED_DESC */
+    { L"自定义任务栏位置", L"自訂工作列位置", L"Custom taskbar position", L"タスクバーの位置を指定", L"작업 표시줄 위치 지정", L"Положение на панели" },
+    { L"自动避开其他任务栏图标", L"自動避開其他工作列圖示", L"Avoids other taskbar icons", L"他のアイコンを避けて表示", L"다른 아이콘을 피해 표시", L"Не перекрывает значки" },
     /* STR_CAPSULE_ANCHOR / FIRST / BEFORE / AFTER / LAST / CUSTOM */
     { L"任务栏位置", L"工作列位置", L"Taskbar position", L"タスクバー上の位置", L"작업 표시줄 위치", L"Позиция на панели" },
     { L"最左侧", L"最左側", L"Far left", L"左端", L"맨 왼쪽", L"Левый край" },

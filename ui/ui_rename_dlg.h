@@ -5,6 +5,8 @@
 
 namespace octans_ui {
 
+int ShowPollSecondsDialog(HWND owner, bool is_dark, int current_seconds);
+
 /* Show a minimal Win11-styled native modal prompt to edit a device alias.
  * Returns true if the user confirmed a new non-empty alias (copied to out_alias). */
 bool ShowRenameAliasDialog(

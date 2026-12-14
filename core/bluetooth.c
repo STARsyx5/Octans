@@ -9,6 +9,8 @@
 #include <windows.devices.bluetooth.h>
 
 #include "bluetooth.h"
+#include "hid_enum.h"
+#include <stdio.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -645,8 +647,9 @@ void octans_bt_verify_candidate(octans_bt_battery_t *item, octans_bt_evidence_t 
     item->battery_percent = item->is_connected && e->raw>=0 && e->raw<=100 ? (int8_t)e->raw : -1;
 }
 
-size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_evidence_t *evidence,
-                          const char *target) {
+static size_t bt_enumerate_internal(octans_bt_battery_t *out, size_t max_count,
+                                    octans_bt_evidence_t *evidence, const char *target,
+                                    octans_select_fn selected, void *ctx) {
     if (!out || max_count == 0) return 0;
 
     bt_pnp_group_t *groups = (bt_pnp_group_t *)calloc(OCTANS_BT_MAX_GROUPS, sizeof(*groups));
@@ -684,6 +687,13 @@ size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_
 
             char mac[16];
             octans_bt_extract_mac(inst_id, mac);
+            /* 诊断必须覆盖显示范围之外的候选，不能套用显示筛选。 */
+            if (!evidence && selected) {
+                char id[64], instance[256];
+                if (!mac[0]) octans_wide_to_utf8(inst_id, instance, sizeof(instance));
+                snprintf(id, sizeof(id), "bt:%.58s", mac[0] ? mac : instance);
+                if (!selected(ctx, id)) continue;
+            }
 
             DEVPROPTYPE ptype = 0;
             uint8_t bat_val = 0;
@@ -833,6 +843,16 @@ size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_
     return count;
 }
 
+size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_evidence_t *evidence,
+                          const char *target) {
+    return bt_enumerate_internal(out, max_count, evidence, target, NULL, NULL);
+}
+
+size_t octans_bt_enumerate_selected(octans_bt_battery_t *out, size_t max_count,
+                                    octans_select_fn selected, void *ctx) {
+    return bt_enumerate_internal(out, max_count, NULL, NULL, selected, ctx);
+}
+
 size_t octans_bt_enumerate(octans_bt_battery_t *out, size_t max_count) {
-    return octans_bt_diagnose(out, max_count, NULL, NULL);
+    return octans_bt_enumerate_selected(out, max_count, NULL, NULL);
 }

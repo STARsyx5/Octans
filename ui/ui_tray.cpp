@@ -1150,25 +1150,38 @@ void TraySyncAll(
     if (!g_tray.host_hwnd) return;
     if (count > MAX_DEVICES) count = MAX_DEVICES;
     if (pinned_count > MAX_DEVICES) pinned_count = MAX_DEVICES;
+    SyncDisplayScope();
 
     UINT dpi = GetTaskbarDpi();
     int icon_px = GetTrayIconPx(dpi);
     bool tb_dark = DetectTaskbarDarkMode();
 
     /* Resolve active pinned devices in user-pinned order */
-    int matched[MAX_DEVICES];
+    const octans_device_view_t *matched[MAX_DEVICES];
     size_t matched_count = 0;
+    UiState &st = GetState();
     for (size_t p = 0; p < pinned_count; ++p) {
         if (!pinned_ids[p][0]) continue;
         for (size_t i = 0; i < count; ++i) {
             if (strcmp(devices[i].id, pinned_ids[p]) == 0) {
-                matched[matched_count++] = static_cast<int>(i);
+                if (st.follow_mask & octans_follow_flag(devices[i].kind)) break;
+                matched[matched_count++] = &devices[i];
                 break;
             }
         }
     }
 
-    const UiState &st = GetState();
+    if (!(st.follow_mask & OCTANS_FOLLOW_MOUSE) || IsDeviceHidden(st, st.last_mouse.id) ||
+        IsDeviceHidden(st, st.active_mouse)) {
+        st.last_mouse.id[0] = '\0';
+    } else if (matched_count < MAX_DEVICES) {
+        const auto *mouse = octans_tray_mouse(devices, count, st.active_mouse, &st.last_mouse);
+        if (mouse) matched[matched_count++] = mouse;
+    }
+    if ((st.follow_mask & OCTANS_FOLLOW_KEYBOARD) && matched_count < MAX_DEVICES) {
+        int index = octans_follow_index(devices, count, OCTANS_DEV_KEYBOARD, st.active_keyboard);
+        if (index >= 0) matched[matched_count++] = &devices[index];
+    }
     const bool want_taskbar = (st.display_mode != DISPLAY_MODE_TRAY_ONLY && st.taskbar_display[0] != L'\0');
 
     if (matched_count == 0) {
@@ -1238,8 +1251,13 @@ void TraySyncAll(
     const bool system_dark = st.theme_mode == THEME_MODE_SYSTEM ? tb_dark : SystemTaskbarDarkMode();
     size_t on_bar = 0;
     for (size_t s = 0; s < matched_count; ++s) {
-        const auto &dev = devices[matched[s]];
+        const auto &dev = *matched[s];
         BuildPinnedDeviceTooltip(tips[s], 128, dev);
+        if (matched[s] == &st.last_mouse && dev.battery_percent >= 0) {
+            size_t used = wcslen(tips[s]);
+            _snwprintf(tips[s] + used, 127 - used, L"\n%ls", Tr(STR_LAST_READING));
+            tips[s][127] = L'\0';
+        }
         const auto prefs = DisplayFor(dev.id);
         modes[s] = prefs.display_mode;
         device_dark[s] = prefs.theme_mode == THEME_MODE_SYSTEM ? system_dark : prefs.theme_mode == THEME_MODE_DARK;
@@ -1254,7 +1272,7 @@ void TraySyncAll(
     SyncTaskbarBattery(taskbar_items, on_bar, tb_dark);
     // Keep each device reachable while its screen is disconnected or its gap is too small.
     for (size_t s = 0; s < matched_count; ++s) {
-        const auto &dev = devices[matched[s]];
+        const auto &dev = *matched[s];
         if (modes[s] == DISPLAY_MODE_TASKBAR_ONLY && TaskbarShowsDevice(dev.id)) {
             DetachTraySlotFromShell(s);
         } else {

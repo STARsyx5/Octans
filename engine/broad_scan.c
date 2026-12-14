@@ -238,7 +238,8 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
                                   const wchar_t *auto_save_ini_path,
                                   int debug_log,
                                   octans_proto_reading_t *out_readings,
-                                  size_t max_readings) {
+                                  size_t max_readings,
+                                  int (*cancelled)(void *ctx), void *ctx) {
     if (!ifaces || iface_count == 0 || !group_hit || !out_readings || max_readings == 0) return 0;
 
     size_t produced = 0;
@@ -262,6 +263,7 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
 
         int hit_this_iface = 0;
         for (size_t c = 0; c < cand_n; ++c) {
+            if (cancelled && cancelled(ctx)) return produced;
             octans_user_rule_t probe_rule;
             memset(&probe_rule, 0, sizeof(probe_rule));
             snprintf(probe_rule.section, sizeof(probe_rule.section), "broad_%04x", (unsigned)info->vid);

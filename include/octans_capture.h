@@ -2,11 +2,13 @@
 #define OCTANS_CAPTURE_H
 #include <windows.h>
 #include "octans_ui_api.h"
+#include "../core/bluetooth.h"
+#include "../core/hid_enum.h"
 
 /* Private extension of the v3 request, never passed to the legacy queue. */
 #define OCTANS_DIAG_CAPTURE 3
 #define OCTANS_DIAG_SHOW 100
-#define OCTANS_CHOICES 161
+#define OCTANS_CHOICES (OCTANS_MAX_HID_IFACES + OCTANS_MAX_BT_DEVICES + 1)
 enum { CAP_LIST = 1, CAP_BEGIN, CAP_OFF, CAP_ON, CAP_CABLE, CAP_UNPLUG, CAP_FINISH, CAP_LINK, CAP_MARK };
 enum { TARGET_HID, TARGET_BT };
 enum { DIAG_TARGETED, DIAG_BROAD_MANUAL, DIAG_BROAD_RETRY, DIAG_BROAD_TIMER, DIAG_BROAD_RECONNECT };

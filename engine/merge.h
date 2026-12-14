@@ -27,6 +27,7 @@ typedef struct octans_device_slot {
     uint64_t last_seen_ms;
     uint64_t last_valid_ms;
     char last_stable_id[64];
+    char input_group[64];
     wchar_t raw_name[64];
     wchar_t alias[64];
 } octans_device_slot_t;
@@ -48,6 +49,7 @@ int octans_merge_deferred(const octans_merge_state_t *m, const char *group, unsi
 
 /** Initialize merge state. */
 void octans_merge_init(octans_merge_state_t *m);
+void octans_merge_key(const octans_proto_reading_t *reading, char *out, size_t cap);
 
 /** Set/clear pinned device ID (shown first). */
 void octans_merge_set_pin(octans_merge_state_t *m, const char *device_id);
@@ -60,6 +62,7 @@ void octans_merge_apply(octans_merge_state_t *m,
                         const octans_proto_reading_t *readings,
                         size_t count,
                         uint64_t now_ms);
+void octans_merge_apply_partial(octans_merge_state_t *m, const octans_proto_reading_t *reading, uint64_t now_ms);
 
 /** Apply a Barracuda reading between complete scans, without aging other slots. */
 void octans_merge_apply_barracuda(octans_merge_state_t *m, const octans_proto_reading_t *reading,

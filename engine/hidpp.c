@@ -416,6 +416,8 @@ octans_device_kind_t octans_hidpp_map_kind(uint8_t dev_type) {
 }
 
 typedef struct hidpp_channel {
+    octans_hidpp_select_fn selected;
+    void *ctx;
     octans_hid_dev_t long_dev;
     octans_hid_dev_t short_dev;
     int has_short;
@@ -591,6 +593,7 @@ static int hidpp_read_identity(hidpp_channel_t *ch,
 
 static int hidpp_read_v10_slot(hidpp_channel_t *ch, uint8_t slot, octans_proto_reading_t *r) {
     if (!ch->has_short) return 0;
+    if (ch->selected && !ch->selected(ch->ctx, r)) return 0;
     /* Note: HID++ 1.0 register 0x0F is confirmed nonexistent and excluded to avoid wasted probe timeouts. */
     static const uint8_t regs[2] = {0x0Du, 0x07u};
     for (int i = 0; i < 2; ++i) {
@@ -625,7 +628,9 @@ static int hidpp_query_slot(hidpp_channel_t *ch,
                             int is_receiver,
                             int is_headset_hint,
                             octans_proto_reading_t *out) {
+    if (ch->selected && !ch->selected(ch->ctx, NULL)) return 0;
     octans_reading_init(out);
+    memcpy(out->input_group, info->group_key, sizeof(out->input_group));
     out->vid = info->vid;
     out->pid = info->pid;
     if (info->is_bluetooth) {
@@ -705,6 +710,7 @@ static int hidpp_query_slot(hidpp_channel_t *ch,
                             out->stable_id, sizeof(out->stable_id)) < 0) {
         return 0;
     }
+    if (ch->selected && !ch->selected(ch->ctx, out)) return 0;
     int prefer_headset = is_headset_hint || (out->kind == OCTANS_DEV_HEADSET);
 
     typedef struct {
@@ -802,8 +808,9 @@ static int hidpp_query_slot(hidpp_channel_t *ch,
 size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
                              const octans_hid_info_t *ifaces,
                              size_t iface_count,
+                             const int *skip,
                              octans_proto_reading_t *out,
-                             size_t max_out) {
+                             size_t max_out, octans_hidpp_select_fn selected, void *ctx) {
     if (!ifaces || !out || max_out == 0) return 0;
 
     int seen_group[OCTANS_MAX_HID_IFACES];
@@ -811,13 +818,14 @@ size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
     size_t count = 0;
 
     for (size_t i = 0; i < iface_count && count < max_out; ++i) {
-        if (ifaces[i].vid != OCTANS_LOGITECH_VID || seen_group[i]) continue;
+        if (ifaces[i].vid != OCTANS_LOGITECH_VID || seen_group[i] || (skip && skip[i])) continue;
+        if (selected && !selected(ctx, NULL)) break;
 
         const octans_hid_info_t *long_if = NULL;
         const octans_hid_info_t *short_if = NULL;
 
         for (size_t j = i; j < iface_count; ++j) {
-            if (ifaces[j].vid != OCTANS_LOGITECH_VID) continue;
+            if (ifaces[j].vid != OCTANS_LOGITECH_VID || (skip && skip[j])) continue;
             if (strcmp(ifaces[i].group_key, ifaces[j].group_key) != 0) continue;
             seen_group[j] = 1;
 
@@ -837,6 +845,8 @@ size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
 
         hidpp_channel_t ch;
         memset(&ch, 0, sizeof(ch));
+        ch.selected = selected;
+        ch.ctx = ctx;
         ch.is_bluetooth = long_if->is_bluetooth;
         if (octans_hid_open(long_if->path, 1, 1, &ch.long_dev) < 0 || !ch.long_dev.can_write) {
             octans_hid_close(&ch.long_dev);
@@ -874,6 +884,16 @@ size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
         } else {
             octans_proto_reading_t r;
             if (is_hs && (long_if->pid == 0x0AC4u || long_if->pid == 0x0A66u)) {
+                octans_reading_init(&r);
+                r.vid = long_if->vid;
+                r.pid = long_if->pid;
+                r.kind = OCTANS_DEV_HEADSET;
+                wcsncpy(r.name, hs_name, 63);
+                if (selected && !selected(ctx, &r)) {
+                    if (ch.has_short) octans_hid_close(&ch.short_dev);
+                    octans_hid_close(&ch.long_dev);
+                    continue;
+                }
                 /* G535/G533 headset 1.0 charge register over long report. */
                 uint8_t req[20];
                 memset(req, 0, sizeof(req));
@@ -926,8 +946,11 @@ size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
             }
         }
 
-        for (size_t k = group_start; k < count; ++k)
+        /* 排程分组与输入绑定分组来自同一物理接口，两者都要保留。 */
+        for (size_t k = group_start; k < count; ++k) {
             memcpy(out[k].poll_group, long_if->group_key, sizeof(out[k].poll_group));
+            memcpy(out[k].input_group, long_if->group_key, sizeof(out[k].input_group));
+        }
         if (ch.has_short) octans_hid_close(&ch.short_dev);
         octans_hid_close(&ch.long_dev);
     }

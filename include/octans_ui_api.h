@@ -116,6 +116,27 @@ void octans_ui_shutdown(void);
 /** Push latest merged device list snapshot to the UI. */
 void octans_ui_on_devices_changed(const octans_device_view_t *devices, size_t count);
 
+typedef void (*octans_input_fn)(void *ctx, uint64_t key, octans_device_kind_t kind, char id[64]);
+int octans_ui_watch_input(octans_input_fn resolve);
+
+#define OCTANS_DISPLAY_LIMIT 32
+typedef struct octans_display_scope {
+    int panel_open;
+    unsigned follow_mask;
+    size_t pinned_count;
+    char pinned[OCTANS_DISPLAY_LIMIT][64];
+    size_t hidden_count;
+    char hidden[OCTANS_DISPLAY_LIMIT][64];
+    char keyboard[64];
+    int visible_only;
+    size_t visible_count;
+    char visible[OCTANS_DISPLAY_LIMIT][64];
+} octans_display_scope_t;
+
+typedef void (*octans_display_fn)(void *ctx, const octans_display_scope_t *scope);
+typedef int (*octans_select_fn)(void *ctx, const char *id);
+void octans_ui_watch_display(octans_display_fn update);
+
 /** Show or toggle the floating battery panel anchored near (anchor_x, anchor_y) in screen px. */
 void octans_ui_show_panel(int anchor_x, int anchor_y);
 

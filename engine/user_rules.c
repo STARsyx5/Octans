@@ -507,7 +507,7 @@ static int find_template_entry(octans_proto_variant_t var, proto_entry_t *out) {
     return 0;
 }
 
-static void init_reading_from_rule(const octans_user_rule_t *r,
+void octans_user_rule_init_reading(const octans_user_rule_t *r,
                                    const octans_hid_info_t *info,
                                    octans_proto_reading_t *out) {
     octans_reading_init(out);
@@ -531,6 +531,7 @@ static void init_reading_from_rule(const octans_user_rule_t *r,
     } else {
         _snwprintf(out->name, 64, L"HID %04X:%04X", (unsigned)info->vid, (unsigned)info->pid);
     }
+    memcpy(out->input_group, info->group_key, sizeof(out->input_group));
     snprintf(out->stable_id, sizeof(out->stable_id),
              "usr:%04x:%04x:%s", (unsigned)info->vid, (unsigned)info->pid, r->section);
     snprintf(out->source_tag, sizeof(out->source_tag), "rule:%s", r->section);
@@ -574,7 +575,7 @@ int octans_user_rule_query_iface(const octans_user_rule_t *r,
     }
 
     if (info->is_system_exclusive) return 0;
-    init_reading_from_rule(r, info, out);
+    octans_user_rule_init_reading(r, info, out);
 
     int want_write = (r->tx != TX_LISTEN && r->tx != TX_FEATURE && r->req_hex_len > 0) ? 1 : 0;
     int want_read = (r->tx != TX_FEATURE || info->input_len > 0) ? 1 : 0;

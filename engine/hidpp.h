@@ -14,6 +14,7 @@ extern "C" {
 #endif
 
 #define OCTANS_LOGITECH_VID 0x046Du
+typedef int (*octans_hidpp_select_fn)(void *ctx, const octans_proto_reading_t *reading);
 
 /** Check if PID/product string corresponds to a Logitech wireless receiver. */
 int octans_hidpp_is_receiver_pid(uint16_t pid, const wchar_t *product);
@@ -93,8 +94,9 @@ octans_device_kind_t octans_hidpp_map_kind(uint8_t dev_type);
 size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
                              const octans_hid_info_t *ifaces,
                              size_t iface_count,
+                             const int *skip,
                              octans_proto_reading_t *out,
-                             size_t max_out);
+                             size_t max_out, octans_hidpp_select_fn selected, void *ctx);
 
 #ifdef __cplusplus
 }

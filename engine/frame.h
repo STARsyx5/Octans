@@ -23,6 +23,7 @@ typedef struct octans_proto_reading {
     int offline;
     int drop_when_missing; /**< Remove on a missed poll instead of retaining a sleeping card. */
     char stable_id[64];
+    char input_group[64];
     wchar_t name[64];
     wchar_t brand[32];
     uint16_t vid;

@@ -293,7 +293,7 @@ static int kinds_compatible(octans_device_kind_t a, octans_device_kind_t b) {
     return a == b;
 }
 
-static void compute_merge_key(const octans_proto_reading_t *r, char *out, size_t cap) {
+void octans_merge_key(const octans_proto_reading_t *r, char *out, size_t cap) {
     if (is_exact_hidpp_unit_id(r->stable_id)) {
         /* Exact Logitech unitid (hidpp:xxxxxxxx) merges across dongle & wired cable. */
         strncpy(out, r->stable_id, cap - 1);
@@ -566,7 +566,7 @@ static void apply_readings(octans_merge_state_t *m,
             /* Keep the key used by existing aliases and tray pins. */
             strcpy(key, "dev:391d:vgndragonflyf1v2se");
         } else {
-            compute_merge_key(r, key, sizeof(key));
+            octans_merge_key(r, key, sizeof(key));
         }
 
         int idx = find_matching_slot(m, r, key, readings, count, updated_this_tick);
@@ -628,6 +628,7 @@ static void apply_readings(octans_merge_state_t *m,
             if (r->stable_id[0]) {
                 strncpy(s->last_stable_id, r->stable_id, sizeof(s->last_stable_id) - 1);
                 s->last_stable_id[sizeof(s->last_stable_id) - 1] = '\0';
+                memcpy(s->input_group, r->input_group, sizeof(s->input_group));
             }
             if (r->vid != 0 && !is_bt_id(r->stable_id)) {
                 s->has_vendor_identity = 1;
@@ -792,10 +793,14 @@ void octans_merge_apply(octans_merge_state_t *m, const octans_proto_reading_t *r
     apply_readings(m, readings, count, now_ms, 1);
 }
 
+void octans_merge_apply_partial(octans_merge_state_t *m, const octans_proto_reading_t *reading, uint64_t now_ms) {
+    apply_readings(m, reading, 1u, now_ms, 0);
+}
+
 void octans_merge_apply_barracuda(octans_merge_state_t *m, const octans_proto_reading_t *reading,
                                   uint64_t now_ms) {
     if (reading->valid) {
-        apply_readings(m, reading, 1u, now_ms, 0);
+        octans_merge_apply_partial(m, reading, now_ms);
     } else {
         const int slot = find_slot_by_id(m, reading->stable_id);
         if (slot >= 0) m->slots[slot].in_use = 0;

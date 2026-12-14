@@ -20,6 +20,11 @@
 namespace octans_ui {
 
 static UiState g_state;
+static octans_input_fn g_resolve_input = nullptr;
+static octans_display_fn g_update_display = nullptr;
+static HANDLE g_last_input[2] = {};
+static uint64_t g_input_time[2] = {};
+static uint64_t g_pending_keyboard = 0;
 static UINT g_msg_taskbar_created = 0;
 static constexpr UINT_PTR TIMER_SCAN_SETTLE      = 2;
 static constexpr UINT_PTR TIMER_SCAN_DONE_FADE   = 3;
@@ -28,6 +33,7 @@ static constexpr UINT_PTR TIMER_AUTO_UPDATE_BOOT = 5;
 static constexpr UINT_PTR TIMER_AUTO_UPDATE_POLL  = 6;
 static constexpr UINT_PTR TIMER_SCAN_WATCHDOG     = 7;
 static constexpr UINT_PTR TIMER_TASKBAR_REFRESH   = 8;
+static constexpr UINT_PTR TIMER_MOUSE_IDLE        = 9;
 static constexpr uint64_t kAutoUpdateIntervalSec = 86400ULL;
 static octans_device_view_t g_deferred_devices[MAX_DEVICES] = {};
 static size_t g_deferred_count = 0;
@@ -283,6 +289,7 @@ static void LoadUiConfig() {
     g_state.custom_panel_y = _wtoi(pos_w);
 
     g_state.auto_check_updates = (GetPrivateProfileIntW(L"UI", L"AutoCheckUpdates", 1, ini) != 0);
+    g_state.follow_mask = GetPrivateProfileIntW(L"UI", L"FollowInput", 0, ini) & 3u;
     g_state.theme_mode = ResolveThemeModeConfig(static_cast<int>(GetPrivateProfileIntW(L"UI", L"ThemeMode", 0, ini)));
     g_state.is_dark = ResolveEffectiveDarkMode(g_state.theme_mode);
     GetPrivateProfileStringW(L"UI", L"TaskbarDisplay", L"", g_state.taskbar_display, CCHDEVICENAME, ini);
@@ -526,6 +533,8 @@ static void SaveUiConfig() {
     WritePrivateProfileStringW(L"UI", L"PanelPosY", buf, ini);
 
     WritePrivateProfileStringW(L"UI", L"AutoCheckUpdates", g_state.auto_check_updates ? L"1" : L"0", ini);
+    _snwprintf(buf, 31, L"%u", g_state.follow_mask);
+    WritePrivateProfileStringW(L"UI", L"FollowInput", buf, ini);
     _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.theme_mode));
     WritePrivateProfileStringW(L"UI", L"ThemeMode", buf, ini);
     _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.display_mode));
@@ -594,6 +603,12 @@ UiState &GetState() {
 
 bool IsDevicePinned(const UiState &st, const char *device_id) {
     if (!device_id || !device_id[0]) return false;
+    for (size_t index = 0; st.follow_mask && index < st.device_count; ++index) {
+        const auto &dev = st.devices[index];
+        if (strcmp(dev.id, device_id) || !(st.follow_mask & octans_follow_flag(dev.kind))) continue;
+        const char *active = dev.kind == OCTANS_DEV_MOUSE ? st.active_mouse : st.active_keyboard;
+        return octans_follow_index(st.devices, st.device_count, dev.kind, active) == static_cast<int>(index);
+    }
     for (size_t i = 0; i < st.pinned_count && i < MAX_DEVICES; ++i) {
         if (strcmp(st.pinned_ids[i], device_id) == 0) {
             return true;
@@ -824,12 +839,79 @@ int SelectFallbackTrayDeviceIndex(const octans_device_view_t *devices, size_t co
     return 0;
 }
 
+void SyncDisplayScope() {
+    if (!g_update_display) return;
+    octans_display_scope_t scope = {};
+    scope.panel_open = PanelIsVisible();
+    scope.hidden_count = g_state.hidden_count;
+    memcpy(scope.hidden, g_state.hidden_ids, scope.hidden_count * sizeof(scope.hidden[0]));
+    if (g_state.display_mode != DISPLAY_MODE_TASKBAR_ONLY || g_state.taskbar_display[0]) {
+        scope.follow_mask = g_state.follow_mask;
+        scope.pinned_count = g_state.pinned_count;
+        memcpy(scope.pinned, g_state.pinned_ids, scope.pinned_count * sizeof(scope.pinned[0]));
+        scope.visible_only = g_state.initial_scan_done;
+        for (size_t index = 0; index < g_state.device_count; ++index) {
+            const auto &device = g_state.devices[index];
+            if (IsDevicePinned(g_state, device.id))
+                memcpy(scope.visible[scope.visible_count++], device.id, sizeof(device.id));
+        }
+        if (scope.follow_mask & OCTANS_FOLLOW_KEYBOARD) {
+            int selected = octans_follow_index(g_state.devices, g_state.device_count,
+                                               OCTANS_DEV_KEYBOARD, g_state.active_keyboard);
+            const char *id = !g_state.active_keyboard[0] && selected >= 0
+                ? g_state.devices[selected].id : g_state.active_keyboard;
+            memcpy(scope.keyboard, id, sizeof(scope.keyboard));
+        }
+    }
+    g_update_display(g_state.backend_ctx, &scope);
+}
+
+static void KeepExternalDevices() {
+    size_t visible = 0;
+    bool keep[MAX_DEVICES] = {};
+    for (size_t index = 0; index < g_state.device_count; ++index)
+        keep[index] = IsDevicePinned(g_state, g_state.devices[index].id);
+    for (size_t index = 0; index < g_state.device_count; ++index) {
+        if (!keep[index]) continue;
+        if (visible != index) {
+            g_state.devices[visible] = g_state.devices[index];
+            g_state.raw_kinds[visible] = g_state.raw_kinds[index];
+        }
+        ++visible;
+    }
+    g_state.device_count = visible;
+}
+
+void OnPanelClosed() {
+    if (!g_update_display) return;
+    SyncDisplayScope();
+    KeepExternalDevices();
+    PanelOnDevicesChanged(g_state.devices, g_state.device_count);
+    TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
+}
+
 static void FilterAndStoreDevices(const octans_device_view_t *devices, size_t count) {
     if (count > MAX_DEVICES) count = MAX_DEVICES;
+    if (g_resolve_input) {
+        g_resolve_input(g_state.backend_ctx, 0, OCTANS_DEV_MOUSE, g_state.active_mouse);
+        if (g_pending_keyboard && GetTickCount64() - g_input_time[1] < OCTANS_MOUSE_IDLE_MS) {
+            char id[64] = {};
+            g_resolve_input(g_state.backend_ctx, g_pending_keyboard, OCTANS_DEV_KEYBOARD, id);
+            if (id[0]) {
+                g_pending_keyboard = 0;
+                if (!IsDeviceHidden(g_state, id)) memcpy(g_state.active_keyboard, id, sizeof(id));
+            }
+        }
+    }
     size_t out_n = 0;
     if (devices) {
         for (size_t i = 0; i < count && out_n < MAX_DEVICES; ++i) {
+            if (devices[i].power_state == OCTANS_PWR_OFFLINE && !strcmp(g_state.last_mouse.id, devices[i].id))
+                g_state.last_mouse.id[0] = '\0';
             if (IsDeviceHidden(g_state, devices[i].id)) continue;
+            if (!octans_mouse_visible(&devices[i], nullptr)) continue;
+            if (devices[i].kind == OCTANS_DEV_MOUSE && devices[i].battery_percent < 0 &&
+                strcmp(g_state.active_mouse, devices[i].id)) continue;
             g_state.raw_kinds[out_n] = devices[i].kind;
             g_state.devices[out_n] = devices[i];
             octans_device_kind_t ov = GetDeviceKindOverride(g_state, devices[i].id);
@@ -840,6 +922,7 @@ static void FilterAndStoreDevices(const octans_device_view_t *devices, size_t co
         }
     }
     g_state.device_count = out_n;
+    if (g_update_display && !PanelIsVisible()) KeepExternalDevices();
 }
 
 void ScheduleIdleCleanup(UINT delay_ms) {
@@ -871,6 +954,7 @@ static void CompleteScanTransition() {
     }
     g_state.is_scanning = false;
     g_state.initial_scan_done = true;
+    SyncDisplayScope();
 
     if (PanelIsVisible() && g_state.demo_hooks.on_action == nullptr && g_state.host_hwnd) {
         g_state.scan_phase = SCAN_COMPLETE;
@@ -956,6 +1040,7 @@ void ActionTriggerFullScan() {
         g_state.hidden_count = 0;
         for (size_t i = 0; i < MAX_DEVICES; ++i) g_state.hidden_ids[i][0] = '\0';
         SaveUiConfig();
+        SyncDisplayScope();
     }
     if (g_state.host_hwnd) {
         KillTimer(g_state.host_hwnd, TIMER_SCAN_SETTLE);
@@ -1254,8 +1339,95 @@ void ActionSetDeviceAlert(const char *device_id, bool enabled, int threshold) {
     }
 }
 
+static bool RegisterInput(USHORT usage, bool enable) {
+    RAWINPUTDEVICE device = {1, usage, enable ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE),
+                             enable ? g_state.host_hwnd : nullptr};
+    return RegisterRawInputDevices(&device, 1, sizeof(device)) != FALSE;
+}
+
+void ActionSetFollowMode(unsigned mask) {
+    if (mask == g_state.follow_mask || mask > 3u) return;
+    if (g_resolve_input && ((mask ^ g_state.follow_mask) & OCTANS_FOLLOW_KEYBOARD)) {
+        if (!RegisterInput(6, (mask & OCTANS_FOLLOW_KEYBOARD) != 0)) return;
+        g_last_input[1] = nullptr;
+        g_pending_keyboard = 0;
+        g_state.active_keyboard[0] = '\0';
+    }
+    g_state.follow_mask = mask;
+    SaveUiConfig();
+    PanelOnPinnedChanged();
+    TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
+}
+
+static void SetActiveMouse(const char *id) {
+    if (!strcmp(g_state.active_mouse, id)) return;
+    strncpy(g_state.active_mouse, id, sizeof(g_state.active_mouse) - 1);
+    if (!PanelIsVisible()) {
+        KeepExternalDevices();
+    } else {
+        for (size_t index = 0; index < g_state.device_count; ) {
+            const auto &device = g_state.devices[index];
+            if (device.kind != OCTANS_DEV_MOUSE || device.battery_percent >= 0 || !strcmp(device.id, id)) {
+                ++index;
+                continue;
+            }
+            --g_state.device_count;
+            size_t tail = g_state.device_count - index;
+            memmove(&g_state.devices[index], &g_state.devices[index + 1], tail * sizeof(g_state.devices[0]));
+            memmove(&g_state.raw_kinds[index], &g_state.raw_kinds[index + 1], tail * sizeof(g_state.raw_kinds[0]));
+        }
+    }
+    PanelOnDevicesChanged(g_state.devices, g_state.device_count);
+    TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
+}
+
+static void HandleInput(HRAWINPUT input) {
+    RAWINPUT event = {};
+    UINT size = sizeof(event);
+    const RAWINPUTHEADER &header = event.header;
+    if (!g_resolve_input || GetRawInputData(input, RID_INPUT, &event, &size, sizeof(header)) == UINT(-1) ||
+        !header.hDevice || (header.dwType != RIM_TYPEMOUSE && header.dwType != RIM_TYPEKEYBOARD)) return;
+    const bool mouse = header.dwType == RIM_TYPEMOUSE;
+    if (mouse && !event.data.mouse.lLastX && !event.data.mouse.lLastY && !event.data.mouse.usButtonFlags) return;
+    const unsigned slot = mouse ? 0u : 1u;
+    uint64_t now = GetTickCount64();
+    if (g_last_input[slot] == header.hDevice && now - g_input_time[slot] < 1000u) return;
+    g_last_input[slot] = header.hDevice;
+    g_input_time[slot] = now;
+    wchar_t path[512] = {};
+    size = ARRAYSIZE(path);
+    if (GetRawInputDeviceInfoW(header.hDevice, RIDI_DEVICENAME, path, &size) == UINT(-1)) return;
+    const auto kind = mouse ? OCTANS_DEV_MOUSE : OCTANS_DEV_KEYBOARD;
+    char id[64] = {};
+    uint64_t key = octans_input_key(path);
+    g_resolve_input(g_state.backend_ctx, key, kind, id);
+    if (mouse) {
+        SetTimer(g_state.host_hwnd, TIMER_MOUSE_IDLE, OCTANS_MOUSE_IDLE_MS, nullptr);
+        SetActiveMouse(id);
+        return;
+    }
+    g_pending_keyboard = id[0] ? 0 : key;
+    char *active = g_state.active_keyboard;
+    if (!id[0] || !strcmp(active, id) || IsDeviceHidden(g_state, id)) return;
+    memcpy(active, id, sizeof(id));
+    if (!(g_state.follow_mask & octans_follow_flag(kind))) return;
+    PanelOnPinnedChanged();
+    TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
+}
+
 void ActionTogglePinDevice(const char *device_id) {
     if (!device_id || !device_id[0]) return;
+
+    for (size_t index = 0; index < g_state.device_count; ++index) {
+        const auto &dev = g_state.devices[index];
+        if (strcmp(dev.id, device_id)) continue;
+        unsigned flag = octans_follow_flag(dev.kind);
+        if (!(g_state.follow_mask & flag)) break;
+        bool shown = IsDevicePinned(g_state, device_id);
+        ActionSetFollowMode(g_state.follow_mask & ~flag);
+        if (shown != IsDevicePinned(g_state, device_id)) return;
+        break;
+    }
 
     int found = -1;
     for (size_t i = 0; i < g_state.pinned_count && i < MAX_DEVICES; ++i) {
@@ -1728,6 +1900,7 @@ static void ResolveDefaultAnchor(int *ax, int *ay) {
 }
 
 static void MaybeAutoRefreshEmptyPanelOnShow(bool was_visible) {
+    if (g_update_display) return;
     if (!was_visible && PanelIsVisible() &&
         g_state.device_count == 0 &&
         g_state.scan_phase == SCAN_IDLE &&
@@ -1814,7 +1987,15 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     switch (msg) {
+        case WM_INPUT:
+            HandleInput(reinterpret_cast<HRAWINPUT>(lp));
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_TIMER:
+            if (wp == TIMER_MOUSE_IDLE) {
+                KillTimer(hwnd, TIMER_MOUSE_IDLE);
+                SetActiveMouse("");
+                return 0;
+            }
             if (wp == TIMER_SCAN_SETTLE) {
                 KillTimer(hwnd, TIMER_SCAN_SETTLE);
                 if (g_has_deferred) {
@@ -2167,11 +2348,31 @@ extern "C" int octans_ui_init_with_background_refresh(const octans_backend_ops_t
     return 0;
 }
 
+extern "C" void octans_ui_watch_display(octans_display_fn update) {
+    octans_ui::g_update_display = update;
+    octans_ui::SyncDisplayScope();
+}
+
+extern "C" int octans_ui_watch_input(octans_input_fn resolve) {
+    using namespace octans_ui;
+    if (!resolve || !g_state.host_hwnd || !RegisterInput(2, true)) return 0;
+    g_resolve_input = resolve;
+    if ((g_state.follow_mask & OCTANS_FOLLOW_KEYBOARD) && !RegisterInput(6, true))
+        g_state.follow_mask &= ~OCTANS_FOLLOW_KEYBOARD;
+    return 1;
+}
+
 extern "C" void octans_ui_shutdown(void) {
     using namespace octans_ui;
     UiState &st = GetState();
     if (!st.initialized) return;
     st.initialized = false;
+    g_update_display = nullptr;
+    if (g_resolve_input) {
+        RegisterInput(2, false);
+        if (st.follow_mask & OCTANS_FOLLOW_KEYBOARD) RegisterInput(6, false);
+        g_resolve_input = nullptr;
+    }
 
     InterlockedExchange(&g_bg_cancel, 1);
     if (st.host_hwnd) {

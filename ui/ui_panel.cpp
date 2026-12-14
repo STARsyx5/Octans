@@ -2351,6 +2351,7 @@ void PanelShow(int anchor_x, int anchor_y, bool toggle_if_visible,
         }
         ApplyWindowBoundsForAnim();
         ShowWindow(g_panel.hwnd, SW_SHOW);
+        SyncDisplayScope();
         RenderPanel();
     } else {
         ApplyWindowBoundsForAnim();
@@ -2371,6 +2372,7 @@ void PanelHide(bool shared_clock) {
     g_panel.discover_hover = 0;
     g_panel.shared_exit_clock = shared_clock;
     g_panel.want_visible = false;
+    OnPanelClosed();
     g_panel.exiting_layered = true;
     g_panel.exit_u = 0.0f;
     g_panel.hover_card = -1;

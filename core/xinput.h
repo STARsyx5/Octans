@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "octans_ui_api.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +34,12 @@ int octans_xinput_map_battery(uint8_t type, uint8_t level, int *out_pct, int *ou
  */
 size_t octans_xinput_enumerate(octans_xinput_battery_t *out, size_t max_count);
 size_t octans_xinput_enumerate_except(octans_xinput_battery_t *out, size_t max_count, unsigned skip_slots);
+size_t octans_xinput_enumerate_selected(octans_xinput_battery_t *out, size_t max_count,
+                                        octans_select_fn selected, void *ctx);
+/* 先按槽位和显示范围筛选，再请求电量。 */
+size_t octans_xinput_enumerate_except_selected(octans_xinput_battery_t *out, size_t max_count,
+                                               unsigned skip_slots,
+                                               octans_select_fn selected, void *ctx);
 
 /* Diagnostic sessions only. 0:0 means system overview. Returns UTF-8 bytes
  * written without NUL. Short output buffers end with a truncation marker. */

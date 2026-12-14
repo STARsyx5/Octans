@@ -29,11 +29,12 @@
 #include <math.h>
 
 #include "octans_ui_api.h"
+#include "octans_input.h"
 
 namespace octans_ui {
 
 /* Fixed-size capacity — zero dynamic heap churn on hot UI updates. */
-static constexpr size_t MAX_DEVICES = 16;
+static constexpr size_t MAX_DEVICES = OCTANS_DISPLAY_LIMIT;
 
 /* Internal Win32 messages marshaled to the UI thread. */
 static constexpr UINT WM_APP_TRAY_CALLBACK    = WM_APP + 10;
@@ -414,6 +415,10 @@ struct UiState : DisplayPrefs {
     /* Multi-device tray pinning: user can pin any number of devices simultaneously. */
     char pinned_ids[MAX_DEVICES][64] = {};
     size_t pinned_count = 0;
+    unsigned follow_mask = 0;
+    char active_mouse[64] = {};
+    octans_device_view_t last_mouse = {};
+    char active_keyboard[64] = {};
 
     /* User-removed devices (hidden until user clicks "扫描设备"). */
     char hidden_ids[MAX_DEVICES][64] = {};
@@ -468,6 +473,8 @@ UiState &GetState();
 
 /* Multi-pin, hidden, custom icon, per-device style/scale & alert helpers */
 bool IsDevicePinned(const UiState &st, const char *device_id);
+void SyncDisplayScope();
+void OnPanelClosed();
 bool IsDeviceHidden(const UiState &st, const char *device_id);
 bool HasDeviceKindOverride(const UiState &st, const char *device_id);
 octans_device_kind_t GetDeviceKindOverride(const UiState &st, const char *device_id);
@@ -483,6 +490,7 @@ size_t CountActivePinnedDevices(const UiState &st);
 void ActionTriggerRefresh();
 void ActionTriggerFullScan();
 void ActionTogglePinDevice(const char *device_id);
+void ActionSetFollowMode(unsigned mask);
 void ActionRemoveDevice(const char *device_id);
 void ActionSetDeviceKind(const char *device_id, octans_device_kind_t kind);
 void ActionSetDeviceStyle(const char *device_id, int style_or_reset);

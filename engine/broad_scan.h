@@ -59,7 +59,8 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
                                   const wchar_t *auto_save_ini_path,
                                   int debug_log,
                                   octans_proto_reading_t *out_readings,
-                                  size_t max_readings);
+                                  size_t max_readings,
+                                  int (*cancelled)(void *ctx), void *ctx);
 
 #ifdef __cplusplus
 }

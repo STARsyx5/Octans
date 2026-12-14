@@ -2,6 +2,7 @@
 #include "ui_i18n.h"
 #include "ui_theme.h"
 #include "ui_fonts.h"
+#include "octans_core.h"
 
 namespace octans_ui {
 
@@ -10,6 +11,8 @@ static constexpr int IDC_RENAME_CANCEL = IDCANCEL;
 static constexpr int IDC_RENAME_SAVE   = IDOK;
 
 struct RenameSheetState {
+    bool poll_seconds = false;
+    bool invalid = false;
     bool is_dark = true;
     bool accepted = false;
     bool done = false;
@@ -117,7 +120,7 @@ static void RenderRenameSheetToDC(RenameSheetState &st, HDC target_dc) {
             );
 
             brush->SetColor(pal.text_primary);
-            const wchar_t *r_title = Tr(STR_RENAME_TITLE);
+            const wchar_t *r_title = Tr(st.poll_seconds ? STR_POLL_INTERVAL : STR_RENAME_TITLE);
             rt->DrawText(
                 r_title, static_cast<UINT32>(wcslen(r_title)),
                 st.fmt_title.Get(),
@@ -126,7 +129,8 @@ static void RenderRenameSheetToDC(RenameSheetState &st, HDC target_dc) {
             );
 
             brush->SetColor(pal.text_secondary);
-            const wchar_t *r_sub = Tr(STR_RENAME_SUB);
+            if (st.invalid) brush->SetColor(HexColor(st.is_dark ? 0xFF827C : 0xB52B26, 1.0f));
+            const wchar_t *r_sub = Tr(st.poll_seconds ? STR_POLL_RANGE : STR_RENAME_SUB);
             rt->DrawText(
                 r_sub, static_cast<UINT32>(wcslen(r_sub)),
                 st.fmt_sub.Get(),
@@ -216,6 +220,13 @@ static void DrawOwnerDrawPillButton(const RenameSheetState &st, const DRAWITEMST
 static void ConfirmSheet(RenameSheetState &st) {
     if (st.edit) {
         GetWindowTextW(st.edit, st.result, 64);
+    }
+    if (st.poll_seconds && !octans_parse_poll_seconds(st.result)) {
+        st.invalid = true;
+        InvalidateRect(st.hwnd, nullptr, FALSE);
+        SetFocus(st.edit);
+        SendMessageW(st.edit, EM_SETSEL, 0, -1);
+        return;
     }
     st.accepted = true;
     st.done = true;
@@ -356,12 +367,13 @@ static LRESULT CALLBACK RenameSheetProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-bool ShowRenameAliasDialog(
+static bool ShowInputSheet(
     HWND owner,
     bool is_dark,
     const wchar_t *current_name,
     wchar_t *out_alias,
-    size_t out_cap
+    size_t out_cap,
+    bool poll_seconds
 ) {
     if (!out_alias || out_cap == 0) return false;
 
@@ -381,6 +393,7 @@ bool ShowRenameAliasDialog(
     }
 
     RenameSheetState st = {};
+    st.poll_seconds = poll_seconds;
     st.is_dark = is_dark;
     st.dpi = GetWindowDpiSafe(owner);
     float scale = static_cast<float>(st.dpi) / 96.0f;
@@ -413,7 +426,7 @@ bool ShowRenameAliasDialog(
     HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kClassName,
-        Tr(STR_RENAME_TITLE),
+        Tr(poll_seconds ? STR_POLL_INTERVAL : STR_RENAME_TITLE),
         WS_POPUP | WS_CLIPCHILDREN,
         x, y, px_w, px_h,
         owner,
@@ -451,7 +464,7 @@ bool ShowRenameAliasDialog(
         0,
         L"EDIT",
         current_name ? current_name : L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP | (poll_seconds ? ES_NUMBER : 0),
         sc(st.input_box_rc.left + 12.0f),
         sc(st.input_box_rc.top + 9.0f),
         sc((st.input_box_rc.right - st.input_box_rc.left) - 24.0f),
@@ -542,6 +555,18 @@ bool ShowRenameAliasDialog(
         }
     }
     return false;
+}
+
+bool ShowRenameAliasDialog(HWND owner, bool is_dark, const wchar_t *current_name,
+                           wchar_t *out_alias, size_t out_cap) {
+    return ShowInputSheet(owner, is_dark, current_name, out_alias, out_cap, false);
+}
+
+int ShowPollSecondsDialog(HWND owner, bool is_dark, int current_seconds) {
+    wchar_t initial[16] = {}, result[64] = {};
+    _snwprintf(initial, ARRAYSIZE(initial) - 1, L"%d", current_seconds);
+    if (!ShowInputSheet(owner, is_dark, initial, result, ARRAYSIZE(result), true)) return 0;
+    return octans_parse_poll_seconds(result);
 }
 
 } /* namespace octans_ui */

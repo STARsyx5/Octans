@@ -15,6 +15,7 @@
 
 #include "misiom.h"
 #include "../core/hid_dev.h"
+#include "merge.h"
 
 #define OCTANS_MISIOM_IOCTL 0x002214D3u
 
@@ -340,7 +341,8 @@ static int query_misiom_path(const octans_misiom_device_t *dev, const wchar_t *p
     return 1;
 }
 
-size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, octans_proto_reading_t *out, size_t max_out) {
+size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, octans_proto_reading_t *out,
+                              size_t max_out, octans_select_fn selected, void *ctx) {
     if (!out || max_out == 0u) return 0u;
 
     misiom_group_t groups[16];
@@ -357,6 +359,14 @@ size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, octans_proto
             octans_misiom_format_stable_id(groups[i].dev->vid, groups[i].dev->pid,
                                            groups[i].paths[j].path, key, sizeof(key));
             if (octans_merge_deferred(schedule, key, 0)) break;
+            if (selected) {
+                char id[64];
+                octans_reading_init(&r);
+                r.vid = groups[i].dev->vid;
+                MultiByteToWideChar(CP_UTF8, 0, groups[i].dev->name, -1, r.name, 64);
+                octans_merge_key(&r, id, sizeof(id));
+                if (!selected(ctx, id)) break;
+            }
             if (query_misiom_path(groups[i].dev, groups[i].paths[j].path, &r)) {
                 strcpy(r.poll_group, key);
                 out[count++] = r;

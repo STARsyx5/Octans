@@ -101,6 +101,8 @@ int octans_user_rule_parse_reply(const octans_user_rule_t *r,
  * Optionally captures first received raw packet into `raw_reply_out` / `raw_reply_len`.
  * Returns 1 if a valid reading was produced, 0 otherwise.
  */
+void octans_user_rule_init_reading(const octans_user_rule_t *rule, const octans_hid_info_t *info,
+                                   octans_proto_reading_t *out);
 int octans_user_rule_query_iface(const octans_user_rule_t *r,
                                  const octans_hid_info_t *info,
                                  uint32_t listen_ms,
