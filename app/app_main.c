@@ -44,7 +44,6 @@ typedef struct octans_app {
 
     HWND ctrl_hwnd;
     HDEVNOTIFY dev_notify;
-    UINT msg_show_panel;
     UINT msg_diagnostics;
     HANDLE capture;
     UINT msg_reload_rules;
@@ -507,10 +506,6 @@ static LRESULT CALLBACK app_ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         octans_ui_on_diagnostics_ready(OCTANS_DIAG_SHOW, "", 0);
         return 1;
     }
-    if (g_app.msg_show_panel != 0 && msg == g_app.msg_show_panel) {
-        octans_ui_show_panel(-1, -1);
-        return 0;
-    }
     if (g_app.msg_reload_rules != 0 && msg == g_app.msg_reload_rules) {
         InterlockedExchange(&g_app.want_reload_rules, 1);
         request_rescan(&g_app, RESCAN_BACKGROUND);
@@ -608,7 +603,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show) {
     g_app.silent_mode = has_arg_flag(cmdline, L"--silent") ||
                         has_arg_flag(cmdline, L"--autostart");
     g_app.smoke_ms = parse_smoke_ms(cmdline);
-    g_app.msg_show_panel = RegisterWindowMessageW(L"OctansShowPanelMsg");
     g_app.msg_diagnostics = RegisterWindowMessageW(L"OctansDiagnosticsV2");
     g_app.msg_reload_rules = RegisterWindowMessageW(L"OctansReloadRulesMsg");
 
@@ -637,15 +631,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show) {
         return 0;
     }
 
-    /* Single-instance check (skip in automated --smoke runs if desired, or keep strict) */
     HANDLE mutex = CreateMutexW(NULL, TRUE, L"Local\\OctansBatteryTraySingleInstance");
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!g_app.silent_mode && g_app.smoke_ms == 0) {
-            HWND existing = FindWindowW(L"OctansAppCtrlWnd", NULL);
-            if (existing && g_app.msg_show_panel != 0) {
-                PostMessageW(existing, g_app.msg_show_panel, 0, 0);
-            }
-        }
         CloseHandle(mutex);
         return 0;
     }
@@ -728,12 +715,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show) {
         octans_hid_set_stop_event(g_app.suspend_event);
         g_app.worker_thread = CreateThread(
             NULL, 0, backend_worker_proc, &g_app, 0, NULL);
-    }
-
-    /* Manual launch opens the flyout panel (triggers Wordmark entrance animation);
-     * --silent (autostart) starts quietly in the system tray. */
-    if (!g_app.silent_mode) {
-        octans_ui_show_panel(-1, -1);
     }
 
     MSG msg;

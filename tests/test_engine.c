@@ -9313,6 +9313,18 @@ static void test_poll_cache_and_instance_identity_regressions(void) {
     ASSERT_EQ_INT(4000, retained.voltage_mv);
     ASSERT_EQ_INT(OCTANS_PWR_CHARGING, retained.power_state);
     ASSERT_TRUE(!octans_merge_retain_mouse(&merge, &retained, 80000u, 75000u));
+    ASSERT_TRUE(octans_mouse_has_result(&reading, 1, "group-a"));
+    ASSERT_TRUE(!octans_mouse_has_result(&reading, 1, "group-b"));
+    reading.kind = OCTANS_DEV_KEYBOARD;
+    ASSERT_TRUE(!octans_mouse_has_result(&reading, 1, "group-a"));
+    reading.kind = OCTANS_DEV_MOUSE;
+    reading.valid = 0;
+    ASSERT_TRUE(!octans_mouse_has_result(&reading, 1, "group-a"));
+    reading.asleep = 1;
+    ASSERT_TRUE(octans_mouse_has_result(&reading, 1, "group-a"));
+    reading.asleep = 0;
+    reading.offline = 1;
+    ASSERT_TRUE(octans_mouse_has_result(&reading, 1, "group-a"));
 
     /* HID++ 1.0 固定第二槽位：预筛选与最终查询共用同一稳定实例 ID。 */
     octans_reading_init(&reading);

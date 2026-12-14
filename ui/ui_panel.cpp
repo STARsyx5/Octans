@@ -1947,6 +1947,15 @@ static void HitTestAt(float dip_x, float dip_y, int *out_card, int *out_header_b
 
 static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_WINDOWPOSCHANGING: {
+            auto *position = reinterpret_cast<WINDOWPOS *>(lp);
+            if (!g_panel.want_visible && (position->flags & SWP_SHOWWINDOW)) {
+                position->flags &= ~SWP_SHOWWINDOW;
+                position->flags |= SWP_NOACTIVATE;
+            }
+            break;
+        }
+
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
                 bool interactive = (g_panel.hover_card >= 0 || g_panel.hover_header_btn != 0);

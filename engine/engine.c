@@ -1270,22 +1270,21 @@ static int query_mouse(octans_engine_t *eng, size_t pos, int *group_hit, octans_
     }
     reading->kind = OCTANS_DEV_MOUSE;
     memcpy(reading->input_group, info->group_key, sizeof(reading->input_group));
+    memcpy(reading->poll_group, info->group_key, sizeof(reading->poll_group));
     int paused = dead_group_index(eng->paused_groups, info->group_key);
     if (reading->asleep || reading->offline) {
         pause_mouse_group(eng, info->group_key);
-        if (!received) {
-            if (group_hit) octans_mouse_probe_mark_failed(eng->ifaces, eng->iface_count,
-                                                            pos, eng->mouse_failed);
-            return 0;
-        }
     } else if (paused >= 0) {
         eng->paused_groups[paused][0] = '\0';
     }
     if (!received && !retained) {
-        /* 没有可用缓存时保留分组，让自动用户规则和标准 HID 回退继续。 */
-        if (group_hit) octans_mouse_probe_mark_failed(eng->ifaces, eng->iface_count,
-                                                        pos, eng->mouse_failed);
-        return 0;
+        if (group_hit) {
+            octans_mouse_probe_mark_failed(eng->ifaces, eng->iface_count, pos, eng->mouse_failed);
+            return 0;
+        }
+        if (!current) return 0;
+        reading->valid = 1;
+        reading->link_online = 1;
     }
     if (eng->display_enabled ? !allow_reading(eng, reading) : !current) return 0;
     octans_merge_apply_partial(&eng->merge, reading, GetTickCount64());
@@ -1294,6 +1293,27 @@ static int query_mouse(octans_engine_t *eng, size_t pos, int *group_hit, octans_
                                                      eng->mouse_iface, group_hit);
     notify_devices(eng);
     return 1;
+}
+
+static void finish_mouse_probes(octans_engine_t *eng, octans_proto_reading_t *readings, size_t *count) {
+    for (size_t pos = 0; pos < eng->iface_count; ++pos) {
+        if (!eng->mouse_failed[pos] || !eng->mouse_protocols[pos]) continue;
+        const octans_hid_info_t *info = &eng->ifaces[pos];
+        if (octans_mouse_has_result(readings, *count, info->group_key)) continue;
+        const char *active = active_mouse_group(eng);
+        if (!active || strcmp(active, info->group_key)) {
+            if (eng->scope.panel_open) pause_mouse_group(eng, info->group_key);
+            continue;
+        }
+        if (*count >= 64) return;
+        octans_proto_reading_t *reading = &readings[*count];
+        octans_proto_init_reading_from_entry(eng->mouse_protocols[pos], info, reading);
+        if (!allow_reading(eng, reading)) continue;
+        reading->valid = 1;
+        reading->link_online = 1;
+        memcpy(reading->poll_group, info->group_key, sizeof(reading->poll_group));
+        ++*count;
+    }
 }
 
 static int query_active_mouse(octans_engine_t *eng, int *group_hit, octans_proto_reading_t *reading) {
@@ -1392,6 +1412,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
         eng->iface_count = octans_hid_enumerate(eng->ifaces, OCTANS_MAX_HID_IFACES);
         if (octans_hid_paused()) goto interrupted;
         index_input_routes(eng);
+        dead_group_prune_absent(eng, eng->paused_groups, NULL, NULL);
         if (!manual && eng->scope.panel_open) {
             AcquireSRWLockShared(&eng->input_lock);
             input_route_t *route = find_input_route(eng, eng->mouse_key, OCTANS_DEV_MOUSE);
@@ -1424,6 +1445,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
     if (!bluetooth && octans_ble_active()) octans_ble_stop();
     if (!has_display_target(eng)) {
         octans_engine_stop_barracuda(eng);
+        for (size_t index = 0; index < OCTANS_MAX_DEVICES; ++index)
+            eng->merge.slots[index].poll_due_ms = 0;
         eng->initial_poll_done = 1;
         notify_devices(eng);
         if (eng->poll_mutex) ReleaseMutex(eng->poll_mutex);
@@ -2019,6 +2042,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
         }
     }
     if (octans_hid_paused()) goto interrupted;
+    finish_mouse_probes(eng, readings, &rcount);
 #ifdef OCTANS_DIAG_OBSERVER
     if (poll_session) observe_readings(readings, rcount);
 #endif

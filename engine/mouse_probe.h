@@ -7,6 +7,17 @@
 #include <string.h>
 
 #include "../core/hid_enum.h"
+#include "frame.h"
+
+static inline int octans_mouse_has_result(const octans_proto_reading_t *readings, size_t count,
+                                          const char *group) {
+    for (size_t index = 0; index < count; ++index) {
+        const octans_proto_reading_t *reading = &readings[index];
+        if (reading->kind == OCTANS_DEV_MOUSE && !strcmp(reading->input_group, group) &&
+            (reading->valid || reading->asleep || reading->offline || reading->link_online)) return 1;
+    }
+    return 0;
+}
 
 /* 首选鼠标协议失败时只标记接口，不能提前占用整个接收器分组；
  * 自动用户规则和标准 HID 回退仍然需要访问同组其他集合。 */
