@@ -293,7 +293,46 @@ static int kinds_compatible(octans_device_kind_t a, octans_device_kind_t b) {
     return a == b;
 }
 
+static octans_conn_kind_t vgn_f1_v2_se_conn(const octans_proto_reading_t *r) {
+    if (r->vid != 0x391Du || r->conn == OCTANS_CONN_BLUETOOTH) return OCTANS_CONN_UNKNOWN;
+    if (r->pid == 0x1A16u) return OCTANS_CONN_DONGLE_24G;
+    if (r->pid == 0x1019u) return OCTANS_CONN_WIRED;
+    return OCTANS_CONN_UNKNOWN;
+}
+
+static int is_compx_vxe_r1_nk(const octans_proto_reading_t *r) {
+    return r->vid == 0x373Bu &&
+           ((r->pid == 0x10C7u && r->conn == OCTANS_CONN_WIRED &&
+             !_wcsicmp(r->name, L"VXE R1 NK")) ||
+            (r->pid == 0x10C9u && r->conn == OCTANS_CONN_DONGLE_24G &&
+             !_wcsicmp(r->name, L"NK mouse NANO dongle")));
+}
+
+void octans_merge_normalize_reading(octans_proto_reading_t *reading) {
+    if (!reading) return;
+    octans_conn_kind_t vgn_conn = vgn_f1_v2_se_conn(reading);
+    if (vgn_conn != OCTANS_CONN_UNKNOWN) {
+        reading->conn = vgn_conn;
+        reading->kind = OCTANS_DEV_MOUSE;
+        wcscpy(reading->brand, L"VGN");
+        wcscpy(reading->name, L"VGN 蜻蜓 F1 V2 SE");
+        return;
+    }
+    /* #173：ATK HUB 3.2.36 将有线 MI_00 误报为键盘，接收器名称也不含型号。
+     * 两种记录统一为鼠标，并保留接收器原有的固定设备 ID。 */
+    if (is_compx_vxe_r1_nk(reading)) reading->kind = OCTANS_DEV_MOUSE;
+}
+
 void octans_merge_key(const octans_proto_reading_t *r, char *out, size_t cap) {
+    /* 规范化名称含中文，通用名称键会丢失型号；保留既有别名和固定设备 ID。 */
+    if (vgn_f1_v2_se_conn(r) != OCTANS_CONN_UNKNOWN) {
+        snprintf(out, cap, "dev:391d:vgndragonflyf1v2se");
+        return;
+    }
+    if (is_compx_vxe_r1_nk(r)) {
+        snprintf(out, cap, "dev:373b:nkmousenanodongle");
+        return;
+    }
     if (is_exact_hidpp_unit_id(r->stable_id)) {
         /* Exact Logitech unitid (hidpp:xxxxxxxx) merges across dongle & wired cable. */
         strncpy(out, r->stable_id, cap - 1);
@@ -489,13 +528,6 @@ static int reading_priority(const octans_proto_reading_t *r) {
     return p;
 }
 
-static octans_conn_kind_t vgn_f1_v2_se_conn(const octans_proto_reading_t *r) {
-    if (r->vid != 0x391Du || r->conn == OCTANS_CONN_BLUETOOTH) return OCTANS_CONN_UNKNOWN;
-    if (r->pid == 0x1A16u) return OCTANS_CONN_DONGLE_24G;
-    if (r->pid == 0x1019u) return OCTANS_CONN_WIRED;
-    return OCTANS_CONN_UNKNOWN;
-}
-
 /* #107. With 60/120s polling, a single timeout already exceeds 45s.
  * Keep the existing time limit for other models. Never mask an explicit
  * disconnect or extend the lifetime of a stale slot. */
@@ -542,32 +574,11 @@ static void apply_readings(octans_merge_state_t *m,
         if (!r->valid && !r->asleep && !r->offline && !r->link_online) continue;
 
         char key[64];
-        octans_proto_reading_t canonical;
+        octans_proto_reading_t canonical = *r;
+        octans_merge_normalize_reading(&canonical);
+        r = &canonical;
         octans_conn_kind_t vgn_conn = vgn_f1_v2_se_conn(r);
-        /* #173: ATK HUB 3.2.36 lists these two CompX devices separately.
-         * The mouse's wired MI_00 is a keyboard, and the receiver doesn't
-         * include the model in its name. Keep the receiver's old pin key. */
-        if (r->vid == 0x373Bu &&
-            ((r->pid == 0x10C7u && r->conn == OCTANS_CONN_WIRED &&
-              !_wcsicmp(r->name, L"VXE R1 NK")) ||
-             (r->pid == 0x10C9u && r->conn == OCTANS_CONN_DONGLE_24G &&
-              !_wcsicmp(r->name, L"NK mouse NANO dongle")))) {
-            canonical = *r;
-            canonical.kind = OCTANS_DEV_MOUSE;
-            r = &canonical;
-            strcpy(key, "dev:373b:nkmousenanodongle");
-        } else if (vgn_conn != OCTANS_CONN_UNKNOWN) {
-            canonical = *r;
-            canonical.conn = vgn_conn;
-            canonical.kind = OCTANS_DEV_MOUSE;
-            wcscpy(canonical.brand, L"VGN");
-            wcscpy(canonical.name, L"VGN \u873B\u8713 F1 V2 SE");
-            r = &canonical;
-            /* Keep the key used by existing aliases and tray pins. */
-            strcpy(key, "dev:391d:vgndragonflyf1v2se");
-        } else {
-            octans_merge_key(r, key, sizeof(key));
-        }
+        octans_merge_key(r, key, sizeof(key));
 
         int idx = find_matching_slot(m, r, key, readings, count, updated_this_tick);
         if (idx < 0) {
@@ -775,6 +786,28 @@ static void apply_readings(octans_merge_state_t *m,
             }
         }
     }
+}
+
+int octans_merge_retain_mouse(const octans_merge_state_t *m, octans_proto_reading_t *reading,
+                              uint64_t now_ms, uint64_t max_age_ms) {
+    if (!m || !reading) return 0;
+    for (size_t index = 0; index < OCTANS_MAX_DEVICES; ++index) {
+        const octans_device_slot_t *slot = &m->slots[index];
+        const octans_device_view_t *view = &slot->view;
+        if (!slot->in_use || view->kind != OCTANS_DEV_MOUSE || view->battery_percent < 0 ||
+            view->power_state == OCTANS_PWR_SLEEPING || view->power_state == OCTANS_PWR_OFFLINE ||
+            strcmp(slot->input_group, reading->input_group) || view->vid != reading->vid ||
+            view->pid != reading->pid || !view->updated_ms || now_ms - view->updated_ms > max_age_ms) continue;
+        reading->valid = 1;
+        reading->link_online = 1;
+        reading->battery_percent = view->battery_percent;
+        reading->voltage_mv = view->voltage_mv;
+        reading->power_state = view->power_state;
+        reading->cached_reading = 1;
+        reading->is_estimated = 1;
+        return 1;
+    }
+    return 0;
 }
 
 int octans_merge_deferred(const octans_merge_state_t *m, const char *group, unsigned channel) {

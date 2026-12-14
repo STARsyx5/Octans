@@ -1164,7 +1164,7 @@ void TraySyncAll(
         if (!pinned_ids[p][0]) continue;
         for (size_t i = 0; i < count; ++i) {
             if (strcmp(devices[i].id, pinned_ids[p]) == 0) {
-                if (st.follow_mask & octans_follow_flag(devices[i].kind)) break;
+                if (st.follow_mask & octans_follow_flag(st.raw_kinds[i])) break;
                 matched[matched_count++] = &devices[i];
                 break;
             }
@@ -1175,11 +1175,13 @@ void TraySyncAll(
         IsDeviceHidden(st, st.active_mouse)) {
         st.last_mouse.id[0] = '\0';
     } else if (matched_count < MAX_DEVICES) {
-        const auto *mouse = octans_tray_mouse(devices, count, st.active_mouse, &st.last_mouse);
+        const auto *mouse = octans_tray_mouse_with_kinds(devices, st.raw_kinds, count,
+                                                         st.active_mouse, &st.last_mouse);
         if (mouse) matched[matched_count++] = mouse;
     }
     if ((st.follow_mask & OCTANS_FOLLOW_KEYBOARD) && matched_count < MAX_DEVICES) {
-        int index = octans_follow_index(devices, count, OCTANS_DEV_KEYBOARD, st.active_keyboard);
+        int index = octans_follow_index_with_kinds(devices, st.raw_kinds, count,
+                                                   OCTANS_DEV_KEYBOARD, st.active_keyboard);
         if (index >= 0) matched[matched_count++] = &devices[index];
     }
     const bool want_taskbar = (st.display_mode != DISPLAY_MODE_TRAY_ONLY && st.taskbar_display[0] != L'\0');

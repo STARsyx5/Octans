@@ -19,6 +19,7 @@
 #include "airpods.h"
 #include "../core/ble_adverts.h"
 #include "merge.h"
+#include "mouse_probe.h"
 #include "prototable.h"
 #include "user_rules.h"
 #include "broad_scan.h"
@@ -108,6 +109,7 @@ struct octans_engine {
     int mouse_asleep;
     int mouse_pending;
     uint8_t mouse_iface[OCTANS_MAX_HID_IFACES];
+    uint8_t mouse_failed[OCTANS_MAX_HID_IFACES];
     const proto_entry_t *mouse_protocols[OCTANS_MAX_HID_IFACES];
     int quit_requested;
     wchar_t ini_path[MAX_PATH];
@@ -647,12 +649,14 @@ static int active_keyboard_group(octans_engine_t *eng, const char *group);
 static int allow_reading(octans_engine_t *eng, const octans_proto_reading_t *reading) {
     if (!eng->display_enabled) return 1;
     char id[64];
-    octans_merge_key(reading, id, sizeof(id));
-    const char *group = reading->input_group;
-    const char *active = reading->kind == OCTANS_DEV_MOUSE ? active_mouse_group(eng) : NULL;
+    octans_proto_reading_t canonical = *reading;
+    octans_merge_normalize_reading(&canonical);
+    octans_merge_key(&canonical, id, sizeof(id));
+    const char *group = canonical.input_group;
+    const char *active = canonical.kind == OCTANS_DEV_MOUSE ? active_mouse_group(eng) : NULL;
     int current = active && !strcmp(group, active);
-    if (reading->kind == OCTANS_DEV_KEYBOARD) current = active_keyboard_group(eng, group);
-    return allow_device(eng, id, reading->kind, current);
+    if (canonical.kind == OCTANS_DEV_KEYBOARD) current = active_keyboard_group(eng, group);
+    return allow_device(eng, id, canonical.kind, current);
 }
 
 static int select_hidpp(void *ctx, const octans_proto_reading_t *reading) {
@@ -840,7 +844,7 @@ static void poll_user_rules_pass(octans_engine_t *eng,
             }
             int ok = octans_user_rule_query_iface(&eng->user_rules[u], info,
                                                   eng->cfg.passive_listen_ms, &r, NULL, 0, NULL);
-            if (!ok && is_initial_poll && !eng->display_enabled) {
+            if (!ok && is_initial_poll) {
                 Sleep(120);
                 ok = octans_user_rule_query_iface(&eng->user_rules[u], info,
                                                   eng->cfg.passive_listen_ms, &r, NULL, 0, NULL);
@@ -1208,7 +1212,8 @@ static void restrict_groups(octans_engine_t *eng, int *group_hit) {
         if (info->vid == OCTANS_LOGITECH_VID && info->pid != 0x0B1Cu && info->pid != 0x0AF7u) {
             int keep = (current && (eng->scope.follow_mask & OCTANS_FOLLOW_MOUSE)) ||
                        (active_keyboard_group(eng, info->group_key) && (eng->scope.follow_mask & OCTANS_FOLLOW_KEYBOARD)) ||
-                       scope_has_prefix(eng, "hidpp:") || scope_has_prefix(eng, "dev:046d:");
+                       scope_has_prefix(eng, "hidpp:") || scope_has_prefix(eng, "hidpp10:") ||
+                       scope_has_prefix(eng, "dev:046d:");
             for (size_t slot = 0; !keep && slot < OCTANS_MAX_DEVICES; ++slot) {
                 const octans_device_slot_t *record = &eng->merge.slots[slot];
                 if (record->in_use && !strcmp(record->input_group, info->group_key))
@@ -1228,33 +1233,25 @@ static void pause_mouse_group(octans_engine_t *eng, const char *group) {
     }
 }
 
-static void retain_active_mouse(octans_engine_t *eng, octans_proto_reading_t *reading) {
-    uint64_t now = GetTickCount64();
-    reading->valid = 1;
-    reading->link_online = 1;
+static int retain_active_mouse(octans_engine_t *eng, octans_proto_reading_t *reading) {
+    uint64_t max_age_ms = OCTANS_MOUSE_IDLE_MS;
     for (size_t index = 0; index < OCTANS_MAX_DEVICES; ++index) {
         const octans_device_slot_t *slot = &eng->merge.slots[index];
-        const octans_device_view_t *view = &slot->view;
-        if (!slot->in_use || view->kind != OCTANS_DEV_MOUSE || view->battery_percent < 0 ||
-            view->power_state == OCTANS_PWR_SLEEPING || view->power_state == OCTANS_PWR_OFFLINE ||
-            strcmp(slot->input_group, reading->input_group) || view->vid != reading->vid || view->pid != reading->pid ||
-            !view->updated_ms || now - view->updated_ms > interval_for(eng, view->id) + OCTANS_MOUSE_IDLE_MS) continue;
-        reading->battery_percent = view->battery_percent;
-        reading->voltage_mv = view->voltage_mv;
-        reading->cached_reading = 1;
-        reading->is_estimated = 1;
-        break;
+        if (slot->in_use && !strcmp(slot->input_group, reading->input_group) &&
+            slot->view.vid == reading->vid && slot->view.pid == reading->pid) {
+            max_age_ms += interval_for(eng, slot->view.id);
+            break;
+        }
     }
+    return octans_merge_retain_mouse(&eng->merge, reading, GetTickCount64(), max_age_ms);
 }
 
 static int query_mouse(octans_engine_t *eng, size_t pos, int *group_hit, octans_proto_reading_t *reading) {
     const proto_entry_t *entry = eng->mouse_protocols[pos];
     const octans_hid_info_t *info = &eng->ifaces[pos];
-    if (group_hit) {
-        if (group_hit[pos]) return 0;
-        for (size_t other = 0; other < eng->iface_count; ++other)
-            if (eng->mouse_iface[other] && !strcmp(info->group_key, eng->ifaces[other].group_key)) group_hit[other] = 1;
-    } else {
+    if (eng->mouse_failed[pos]) return 0;
+    if (group_hit && group_hit[pos]) return 0;
+    if (!group_hit) {
         for (size_t rule = 0; rule < eng->user_rule_count; ++rule)
             if (!eng->user_rules[rule].is_auto && octans_user_rule_matches_iface(&eng->user_rules[rule], info))
                 return -1;
@@ -1266,22 +1263,35 @@ static int query_mouse(octans_engine_t *eng, size_t pos, int *group_hit, octans_
     if (poll_cancelled(eng)) return 0;
     const char *active = active_mouse_group(eng);
     int current = active && !strcmp(active, info->group_key);
+    int retained = 0;
     if (!received) {
         octans_proto_init_reading_from_entry(entry, info, reading);
-        if (current) retain_active_mouse(eng, reading);
+        if (current) retained = retain_active_mouse(eng, reading);
     }
     reading->kind = OCTANS_DEV_MOUSE;
     memcpy(reading->input_group, info->group_key, sizeof(reading->input_group));
     int paused = dead_group_index(eng->paused_groups, info->group_key);
-    if (reading->asleep || reading->offline || (!received && !current)) {
+    if (reading->asleep || reading->offline) {
         pause_mouse_group(eng, info->group_key);
-        if (!received) return 0;
+        if (!received) {
+            if (group_hit) octans_mouse_probe_mark_failed(eng->ifaces, eng->iface_count,
+                                                            pos, eng->mouse_failed);
+            return 0;
+        }
     } else if (paused >= 0) {
         eng->paused_groups[paused][0] = '\0';
+    }
+    if (!received && !retained) {
+        /* 没有可用缓存时保留分组，让自动用户规则和标准 HID 回退继续。 */
+        if (group_hit) octans_mouse_probe_mark_failed(eng->ifaces, eng->iface_count,
+                                                        pos, eng->mouse_failed);
+        return 0;
     }
     if (eng->display_enabled ? !allow_reading(eng, reading) : !current) return 0;
     octans_merge_apply_partial(&eng->merge, reading, GetTickCount64());
     update_input_routes(eng, reading, 1);
+    if (group_hit) octans_mouse_probe_mark_complete(eng->ifaces, eng->iface_count, pos,
+                                                     eng->mouse_iface, group_hit);
     notify_devices(eng);
     return 1;
 }
@@ -1345,6 +1355,7 @@ int octans_engine_poll_waking(octans_engine_t *eng) {
         if (eng->poll_mutex) ReleaseMutex(eng->poll_mutex);
         return OCTANS_ERR_IO;
     }
+    memset(eng->mouse_failed, 0, sizeof(eng->mouse_failed));
     begin_scope(eng);
     octans_proto_reading_t reading;
     int result = !octans_hid_paused() && mouse_query_pending(eng) &&
@@ -1406,6 +1417,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
 
     octans_proto_reading_t readings[64];
     size_t rcount = 0;
+    memset(eng->mouse_failed, 0, sizeof(eng->mouse_failed));
     int discover = !eng->display_enabled || eng->scope.panel_open;
     char mouse_id[64];
     int bluetooth = scope_has_prefix(eng, "bt:") || scope_has_prefix(eng, "apple:") || bluetooth_mouse_id(eng, mouse_id);
@@ -1500,6 +1512,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
 
     /* Priority 0: Manual user rules from devices.ini (auto rules run after built-in tables) */
     poll_user_rules_pass(eng, 0, is_initial_poll, group_hit, readings, &rcount);
+    memset(eng->mouse_failed, 0, sizeof(eng->mouse_failed));
     size_t direct_start = rcount;
     if (eng->input_enabled && rcount < 64 && query_active_mouse(eng, group_hit, &readings[rcount]) > 0)
         ++rcount;
@@ -1507,6 +1520,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
         for (int passive = 0; passive <= 1; ++passive) {
             for (size_t pos = 0; pos < eng->iface_count && rcount < 64; ++pos) {
                 if (poll_cancelled(eng)) goto cancelled;
+                if (eng->mouse_failed[pos]) continue;
                 const proto_entry_t *entry = eng->mouse_protocols[pos];
                 if (!entry || !eng->mouse_iface[pos] || group_hit[pos]) continue;
                 if ((entry->tx == TX_LISTEN || (entry->flags & PROTO_F_PASSIVE_ONLY)) != passive) continue;
@@ -1541,8 +1555,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
     }
 
     /* Misiom XMOS/JXi wireless headsets (Aries Pro / Aries Ultra / Alpha Pro / Scorpio) */
-    if (rcount < 64 && (scope_has_prefix(eng, "dev:39a5:") || scope_has_prefix(eng, "dev:3206:") ||
-                        scope_has_prefix(eng, "dev:3a95:"))) {
+    if (rcount < 64 && (scope_has_prefix(eng, "misiom:") || scope_has_prefix(eng, "dev:39a5:") ||
+                        scope_has_prefix(eng, "dev:3206:") || scope_has_prefix(eng, "dev:3a95:"))) {
         size_t m_start = rcount;
         rcount += octans_misiom_poll_all(schedule, readings + rcount, 64u - rcount, selected_id, eng);
         for (size_t m = m_start; m < rcount; ++m) {
@@ -1587,6 +1601,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
             int is_sc900 = (g_protocols[p].variant == VAR_INDEP_AULA_SC900);
             int is_wild = (octans_dec16(g_protocols[p].pid, 2u) == 0xFFFFu);
             if (pass < 0 ? !is_sc900 : (is_sc900 || is_wild != pass)) continue;
+            if (&g_protocols[p] == eng->mouse_protocols[i]) continue;
             if (!octans_proto_matches_iface(&g_protocols[p], info)) continue;
             if (eng->display_enabled && !manual && is_wild && eng->mouse_iface[i] &&
                 !group_recent(eng, info->group_key)) continue;

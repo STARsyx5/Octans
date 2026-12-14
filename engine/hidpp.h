@@ -50,6 +50,9 @@ int octans_hidpp_parse_v10_reg0d(const uint8_t *params, size_t len, octans_proto
 int octans_hidpp_parse_v10_reg07(const uint8_t *params, size_t len, octans_proto_reading_t *out);
 int octans_hidpp_parse_v10_reg0f(const uint8_t *params, size_t len, octans_proto_reading_t *out);
 
+/** 为接收器槽位建立预筛选与合并共用的实例身份；不覆盖已有的 HID++ 2.0 unitId。 */
+void octans_hidpp_set_slot_identity(octans_proto_reading_t *reading, uint8_t slot, int legacy);
+
 /** Classify Logitech modelId prefix (MOUSE./KEYBOARD./HEADSET./GAMEPAD./WHEEL.).
  *  Returns 1 if kind matched, -1 if non-battery (GAMEPAD./WHEEL.), 0 if unrecognized. */
 int octans_hidpp_classify_model_id(const char *model_id, octans_device_kind_t *out_kind);

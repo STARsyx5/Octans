@@ -606,9 +606,11 @@ bool IsDevicePinned(const UiState &st, const char *device_id) {
     if (!device_id || !device_id[0]) return false;
     for (size_t index = 0; st.follow_mask && index < st.device_count; ++index) {
         const auto &dev = st.devices[index];
-        if (strcmp(dev.id, device_id) || !(st.follow_mask & octans_follow_flag(dev.kind))) continue;
-        const char *active = dev.kind == OCTANS_DEV_MOUSE ? st.active_mouse : st.active_keyboard;
-        return octans_follow_index(st.devices, st.device_count, dev.kind, active) == static_cast<int>(index);
+        const auto kind = st.raw_kinds[index];
+        if (strcmp(dev.id, device_id) || !(st.follow_mask & octans_follow_flag(kind))) continue;
+        const char *active = kind == OCTANS_DEV_MOUSE ? st.active_mouse : st.active_keyboard;
+        return octans_follow_index_with_kinds(st.devices, st.raw_kinds, st.device_count,
+                                              kind, active) == static_cast<int>(index);
     }
     for (size_t i = 0; i < st.pinned_count && i < MAX_DEVICES; ++i) {
         if (strcmp(st.pinned_ids[i], device_id) == 0) {
@@ -851,8 +853,9 @@ void SyncDisplayScope() {
         scope.pinned_count = g_state.pinned_count;
         memcpy(scope.pinned, g_state.pinned_ids, scope.pinned_count * sizeof(scope.pinned[0]));
         if (scope.follow_mask & OCTANS_FOLLOW_KEYBOARD) {
-            int selected = octans_follow_index(g_state.devices, g_state.device_count,
-                                               OCTANS_DEV_KEYBOARD, g_state.active_keyboard);
+            int selected = octans_follow_index_with_kinds(g_state.devices, g_state.raw_kinds,
+                                                          g_state.device_count, OCTANS_DEV_KEYBOARD,
+                                                          g_state.active_keyboard);
             const char *id = !g_state.active_keyboard[0] && selected >= 0
                 ? g_state.devices[selected].id : g_state.active_keyboard;
             memcpy(scope.keyboard, id, sizeof(scope.keyboard));
@@ -1373,7 +1376,8 @@ static void SetActiveMouse(const char *id) {
     } else {
         for (size_t index = 0; index < g_state.device_count; ) {
             const auto &device = g_state.devices[index];
-            if (device.kind != OCTANS_DEV_MOUSE || device.battery_percent >= 0 || !strcmp(device.id, id)) {
+            if (g_state.raw_kinds[index] != OCTANS_DEV_MOUSE || device.battery_percent >= 0 ||
+                !strcmp(device.id, id)) {
                 ++index;
                 continue;
             }
@@ -1428,7 +1432,7 @@ void ActionTogglePinDevice(const char *device_id) {
     for (size_t index = 0; index < g_state.device_count; ++index) {
         const auto &dev = g_state.devices[index];
         if (strcmp(dev.id, device_id)) continue;
-        unsigned flag = octans_follow_flag(dev.kind);
+        unsigned flag = octans_follow_flag(g_state.raw_kinds[index]);
         if (!(g_state.follow_mask & flag)) break;
         bool shown = IsDevicePinned(g_state, device_id);
         ActionSetFollowMode(g_state.follow_mask & ~flag);

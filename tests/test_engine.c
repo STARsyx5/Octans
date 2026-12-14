@@ -23,6 +23,7 @@
 #include "../engine/broad_scan.h"
 #include "../engine/diag.h"
 #include "../engine/poll_schedule.h"
+#include "../engine/mouse_probe.h"
 #include "../include/octans_textbuf.h"
 #include "../include/octans_fb_fmt.h"
 #include "../include/octans_agent_prompt.h"
@@ -9213,6 +9214,159 @@ static void test_tray_last_mouse(void) {
     ASSERT_TRUE(!last.id[0]);
 }
 
+static void test_poll_cache_and_instance_identity_regressions(void) {
+    /* 互斥锁超时与成功轮询一样推进排程，不能立即重新抢锁。 */
+    octans_poll_schedule_t sched;
+    octans_poll_schedule_init(&sched, 1000u, 15000u);
+    octans_poll_schedule_mark_polled(&sched, 5000u);
+    ASSERT_EQ_INT(20000, (int)sched.next_poll_ms);
+    ASSERT_EQ_INT(15000, (int)octans_poll_schedule_wait_ms(&sched, 5000u));
+
+    /* 首选鼠标协议失败只标记接口，不能占用分组；命中后才标记整组。 */
+    octans_hid_info_t ifaces[2] = {0};
+    strcpy(ifaces[0].group_key, "same-group");
+    strcpy(ifaces[1].group_key, "same-group");
+    uint8_t mouse_iface[2] = {1, 0};
+    uint8_t failed[2] = {0};
+    int group_hit[2] = {0};
+    octans_mouse_probe_mark_failed(ifaces, 2u, 0u, failed);
+    ASSERT_EQ_INT(1, failed[0]);
+    ASSERT_EQ_INT(1, failed[1]);
+    ASSERT_EQ_INT(0, group_hit[0]);
+    ASSERT_EQ_INT(0, group_hit[1]);
+    octans_mouse_probe_mark_complete(ifaces, 2u, 0u, mouse_iface, group_hit);
+    ASSERT_EQ_INT(1, group_hit[0]);
+    ASSERT_EQ_INT(0, group_hit[1]);
+
+    /* VXE R1 NK 有线误报与接收器在规范化后必须得到原有固定 ID。 */
+    octans_proto_reading_t reading;
+    octans_reading_init(&reading);
+    reading.vid = 0x373Bu;
+    reading.pid = 0x10C7u;
+    reading.kind = OCTANS_DEV_KEYBOARD;
+    reading.conn = OCTANS_CONN_WIRED;
+    wcscpy(reading.name, L"VXE R1 NK");
+    octans_merge_normalize_reading(&reading);
+    ASSERT_EQ_INT(OCTANS_DEV_MOUSE, reading.kind);
+    char id[64], wired_id[64];
+    octans_merge_key(&reading, id, sizeof(id));
+    ASSERT_TRUE(!strcmp(id, "dev:373b:nkmousenanodongle"));
+    reading.pid = 0x10C9u;
+    reading.conn = OCTANS_CONN_DONGLE_24G;
+    wcscpy(reading.name, L"NK mouse NANO dongle");
+    octans_merge_normalize_reading(&reading);
+    octans_merge_key(&reading, wired_id, sizeof(wired_id));
+    ASSERT_TRUE(!strcmp(id, wired_id));
+
+    /* 缓存丢失后重新应用同一固定身份，不得生成第二张卡片。 */
+    reading.valid = 1;
+    reading.battery_percent = 80;
+    reading.power_state = OCTANS_PWR_CHARGING;
+    octans_merge_state_t merge;
+    octans_device_view_t views[2];
+    octans_merge_init(&merge);
+    octans_merge_apply(&merge, &reading, 1u, 1000u);
+    ASSERT_EQ_INT(1, octans_merge_export(&merge, views, 2u));
+    ASSERT_TRUE(!strcmp(views[0].id, id));
+    octans_merge_init(&merge);
+    octans_merge_apply(&merge, &reading, 1u, 32000u);
+    ASSERT_EQ_INT(1, octans_merge_export(&merge, views, 2u));
+    ASSERT_TRUE(!strcmp(views[0].id, id));
+
+    /* VGN F1 V2 SE 的规范化键同样保留旧别名和固定 ID。 */
+    octans_reading_init(&reading);
+    reading.vid = 0x391Du;
+    reading.pid = 0x1A16u;
+    reading.conn = OCTANS_CONN_DONGLE_24G;
+    wcscpy(reading.name, L"2.4G Wireless Mouse");
+    octans_merge_normalize_reading(&reading);
+    ASSERT_EQ_INT(OCTANS_DEV_MOUSE, reading.kind);
+    ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, reading.conn);
+    octans_merge_key(&reading, id, sizeof(id));
+    ASSERT_TRUE(!strcmp(id, "dev:391d:vgndragonflyf1v2se"));
+
+    /* 缓存恢复保留充电状态、电压和读取时间，并且只匹配同一物理分组。 */
+    octans_merge_init(&merge);
+    octans_reading_init(&reading);
+    reading.vid = 0x373Bu;
+    reading.pid = 0x1303u;
+    reading.kind = OCTANS_DEV_MOUSE;
+    reading.conn = OCTANS_CONN_DONGLE_24G;
+    strcpy(reading.input_group, "group-a");
+    strcpy(reading.stable_id, "373b:mouse-a");
+    reading.valid = 1;
+    reading.battery_percent = 87;
+    reading.voltage_mv = 4000;
+    reading.power_state = OCTANS_PWR_CHARGING;
+    octans_merge_apply(&merge, &reading, 1u, 1000u);
+    octans_proto_reading_t retained;
+    octans_reading_init(&retained);
+    retained.vid = reading.vid;
+    retained.pid = reading.pid;
+    strcpy(retained.input_group, "group-b");
+    ASSERT_TRUE(!octans_merge_retain_mouse(&merge, &retained, 2000u, 75000u));
+    ASSERT_TRUE(!retained.valid);
+    strcpy(retained.input_group, "group-a");
+    ASSERT_TRUE(octans_merge_retain_mouse(&merge, &retained, 2000u, 75000u));
+    ASSERT_TRUE(retained.valid && retained.cached_reading);
+    ASSERT_EQ_INT(87, retained.battery_percent);
+    ASSERT_EQ_INT(4000, retained.voltage_mv);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, retained.power_state);
+    ASSERT_TRUE(!octans_merge_retain_mouse(&merge, &retained, 80000u, 75000u));
+
+    /* HID++ 1.0 固定第二槽位：预筛选与最终查询共用同一稳定实例 ID。 */
+    octans_reading_init(&reading);
+    reading.vid = OCTANS_LOGITECH_VID;
+    reading.pid = 0xC52Bu;
+    octans_hidpp_set_slot_identity(&reading, 2u, 1);
+    ASSERT_EQ_INT(1, reading.merge_by_stable_id);
+    ASSERT_TRUE(!strcmp(reading.stable_id, "hidpp10:046d:c52b:slot2"));
+    octans_merge_key(&reading, id, sizeof(id));
+    ASSERT_TRUE(!strcmp(id, reading.stable_id));
+    octans_hidpp_set_slot_identity(&reading, 1u, 1);
+    ASSERT_TRUE(!strcmp(reading.stable_id, "hidpp10:046d:c52b:slot2"));
+    octans_reading_init(&reading);
+    reading.vid = OCTANS_LOGITECH_VID;
+    reading.pid = 0xC52Bu;
+    octans_hidpp_set_slot_identity(&reading, 1u, 1);
+    char other_id[64];
+    octans_merge_key(&reading, other_id, sizeof(other_id));
+    ASSERT_TRUE(strcmp(id, other_id) != 0);
+    strcpy(reading.stable_id, "hidpp:11223344");
+    octans_hidpp_set_slot_identity(&reading, 2u, 1);
+    ASSERT_TRUE(!strcmp(reading.stable_id, "hidpp:11223344"));
+
+    /* Misiom 第二台同型号耳机的预筛选不能退化为模型级 ID。 */
+    const octans_misiom_device_t *misiom = octans_misiom_match_device_path(
+        L"\\\\?\\usb#vid_39a5&pid_3d21&mi_01#7&1234#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\xmosctl",
+        1, NULL);
+    ASSERT_TRUE(misiom != NULL);
+    octans_misiom_init_reading(misiom,
+        L"\\\\?\\usb#vid_39a5&pid_3d21&mi_01#7&1234#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\xmosctl", &reading);
+    ASSERT_EQ_INT(1, reading.merge_by_stable_id);
+    octans_merge_key(&reading, id, sizeof(id));
+    ASSERT_TRUE(!strncmp(id, "misiom:39a5:3d21:", sizeof("misiom:39a5:3d21:") - 1u));
+    ASSERT_TRUE(!strcmp(id, reading.stable_id));
+    octans_misiom_init_reading(misiom,
+        L"\\\\?\\usb#vid_39a5&pid_3d21&mi_01#7&5678#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\xmosctl", &reading);
+    octans_merge_key(&reading, other_id, sizeof(other_id));
+    ASSERT_TRUE(strcmp(id, other_id) != 0);
+
+    /* 展示类型覆盖不得改变后端原始类型对应的跟随和托盘选择。 */
+    octans_device_view_t device[2] = {0};
+    octans_device_kind_t raw_kinds[2] = {OCTANS_DEV_MOUSE, OCTANS_DEV_KEYBOARD};
+    strcpy(device[0].id, "mouse");
+    strcpy(device[1].id, "keyboard");
+    device[0].kind = OCTANS_DEV_KEYBOARD;
+    device[1].kind = OCTANS_DEV_MOUSE;
+    device[0].battery_percent = 80;
+    device[1].battery_percent = 90;
+    ASSERT_EQ_INT(0, octans_follow_index_with_kinds(device, raw_kinds, 2, OCTANS_DEV_MOUSE, "mouse"));
+    ASSERT_EQ_INT(1, octans_follow_index_with_kinds(device, raw_kinds, 2, OCTANS_DEV_KEYBOARD, "keyboard"));
+    octans_device_view_t last = {0};
+    ASSERT_TRUE(octans_tray_mouse_with_kinds(device, raw_kinds, 2, "mouse", &last) == device);
+}
+
 static void test_exact_receiver_status_readers(void) {
     octans_proto_reading_t r;
     octans_hid_info_t info;
@@ -12769,6 +12923,7 @@ int main(void) {
     test_duplicate_same_model_dongles_merge();
     test_aula_g9_metapanda_m6_tarantula();
     test_v200_issues_batch();
+    test_poll_cache_and_instance_identity_regressions();
     test_exact_receiver_status_readers();
     test_exact_receiver_status_readers_batch2();
     test_exact_receiver_status_readers_batch3();

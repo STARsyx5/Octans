@@ -282,6 +282,24 @@ static void collect_candidates(const GUID *guid,
     free(buf);
 }
 
+void octans_misiom_init_reading(const octans_misiom_device_t *dev, const wchar_t *path,
+                                octans_proto_reading_t *out) {
+    if (!dev || !out) return;
+    octans_reading_init(out);
+    out->vid = dev->vid;
+    out->pid = dev->pid;
+    out->kind = OCTANS_DEV_HEADSET;
+    out->conn = OCTANS_CONN_DONGLE_24G;
+    wcsncpy(out->brand, L"Misiom", 31u);
+    out->brand[31] = L'\0';
+    MultiByteToWideChar(CP_UTF8, 0, dev->name, -1, out->name, 64);
+    out->name[63] = L'\0';
+    octans_misiom_format_stable_id(dev->vid, dev->pid, path, out->stable_id, sizeof(out->stable_id));
+    /* 同型号耳机共存时，模型名称不是实例身份；排程、预筛选和合并共用路径哈希。 */
+    out->merge_by_stable_id = 1;
+    snprintf(out->source_tag, sizeof(out->source_tag), "misiom_xmosctl");
+}
+
 static int query_misiom_path(const octans_misiom_device_t *dev, const wchar_t *path, octans_proto_reading_t *out) {
     if (octans_hid_paused()) return 0;
     HANDLE h = CreateFileW(
@@ -328,16 +346,7 @@ static int query_misiom_path(const octans_misiom_device_t *dev, const wchar_t *p
     CloseHandle(h);
     if (!ok) return 0;
 
-    out->vid = dev->vid;
-    out->pid = dev->pid;
-    out->kind = OCTANS_DEV_HEADSET;
-    out->conn = OCTANS_CONN_DONGLE_24G;
-    wcsncpy(out->brand, L"Misiom", 31u);
-    out->brand[31] = L'\0';
-    MultiByteToWideChar(CP_UTF8, 0, dev->name, -1, out->name, 64);
-    out->name[63] = L'\0';
-    octans_misiom_format_stable_id(dev->vid, dev->pid, path, out->stable_id, sizeof(out->stable_id));
-    snprintf(out->source_tag, sizeof(out->source_tag), "misiom_xmosctl");
+    octans_misiom_init_reading(dev, path, out);
     return 1;
 }
 
@@ -361,9 +370,7 @@ size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, octans_proto
             if (octans_merge_deferred(schedule, key, 0)) break;
             if (selected) {
                 char id[64];
-                octans_reading_init(&r);
-                r.vid = groups[i].dev->vid;
-                MultiByteToWideChar(CP_UTF8, 0, groups[i].dev->name, -1, r.name, 64);
+                octans_misiom_init_reading(groups[i].dev, groups[i].paths[j].path, &r);
                 octans_merge_key(&r, id, sizeof(id));
                 if (!selected(ctx, id)) break;
             }

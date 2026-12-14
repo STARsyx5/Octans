@@ -476,7 +476,8 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
             int status = octans_engine_poll_waking(app->eng);
             if (status == OCTANS_OK) continue;
             if (status == OCTANS_ERR_TIMEOUT) {
-                request_rescan(app, RESCAN_WAKE);
+                /* 互斥锁超时后按正常间隔退避，避免持续抢占硬件访问。 */
+                octans_poll_schedule_mark_polled(&app->poll_sched, GetTickCount64());
                 continue;
             }
         }
@@ -487,10 +488,7 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
             } else {
                 status = octans_engine_poll_background(app->eng, (requests & ~RESCAN_WAKE) || reload);
             }
-            if (status == OCTANS_ERR_TIMEOUT) {
-                request_rescan(app, requests ? requests : RESCAN_BACKGROUND);
-                continue;
-            }
+            /* 超时同样推进排程，避免下一轮立即重新抢锁。 */
             octans_poll_schedule_mark_polled(&app->poll_sched, GetTickCount64());
             /* Never spin on an expired device deadline after a timeout or suspend. */
             if (status == OCTANS_OK)

@@ -27,12 +27,15 @@ static inline uint64_t octans_input_key(const wchar_t *path) {
     return hash;
 }
 
-static inline int octans_follow_index(const octans_device_view_t *devices, size_t count,
-                                      octans_device_kind_t kind, const char *active_id) {
+static inline int octans_follow_index_with_kinds(const octans_device_view_t *devices,
+                                                 const octans_device_kind_t *raw_kinds,
+                                                 size_t count, octans_device_kind_t kind,
+                                                 const char *active_id) {
     int fallback = -1, best = 0;
     for (size_t index = 0; index < count; ++index) {
         const octans_device_view_t *device = &devices[index];
-        if (device->kind != kind || device->power_state == OCTANS_PWR_OFFLINE ||
+        octans_device_kind_t actual = raw_kinds ? raw_kinds[index] : device->kind;
+        if (actual != kind || device->power_state == OCTANS_PWR_OFFLINE ||
             device->power_state == OCTANS_PWR_SLEEPING) continue;
         int active = active_id && !strcmp(device->id, active_id);
         if (kind == OCTANS_DEV_MOUSE && !active) continue;
@@ -44,6 +47,11 @@ static inline int octans_follow_index(const octans_device_view_t *devices, size_
         }
     }
     return fallback;
+}
+
+static inline int octans_follow_index(const octans_device_view_t *devices, size_t count,
+                                      octans_device_kind_t kind, const char *active_id) {
+    return octans_follow_index_with_kinds(devices, NULL, count, kind, active_id);
 }
 
 static inline int octans_id_listed(const char ids[][64], size_t count, const char *id) {
@@ -84,16 +92,18 @@ static inline int octans_mouse_visible(const octans_device_view_t *device, const
     return !active_id || (active_id[0] && !strcmp(device->id, active_id));
 }
 
-static inline const octans_device_view_t *octans_tray_mouse(const octans_device_view_t *devices,
-                                                           size_t count, const char *active_id,
-                                                           octans_device_view_t *last) {
+static inline const octans_device_view_t *octans_tray_mouse_with_kinds(const octans_device_view_t *devices,
+                                                                      const octans_device_kind_t *raw_kinds,
+                                                                      size_t count, const char *active_id,
+                                                                      octans_device_view_t *last) {
     if (active_id[0] && strcmp(last->id, active_id)) last->id[0] = '\0';
     const char *target = active_id[0] ? active_id : last->id;
     if (!target[0]) return NULL;
     for (size_t index = 0; index < count; ++index) {
         const octans_device_view_t *device = &devices[index];
+        octans_device_kind_t actual = raw_kinds ? raw_kinds[index] : device->kind;
         if (strcmp(device->id, target)) continue;
-        if (device->kind != OCTANS_DEV_MOUSE || device->power_state == OCTANS_PWR_OFFLINE) {
+        if (actual != OCTANS_DEV_MOUSE || device->power_state == OCTANS_PWR_OFFLINE) {
             last->id[0] = '\0';
             return NULL;
         }
@@ -107,6 +117,12 @@ static inline const octans_device_view_t *octans_tray_mouse(const octans_device_
         break;
     }
     return last->id[0] ? last : NULL;
+}
+
+static inline const octans_device_view_t *octans_tray_mouse(const octans_device_view_t *devices,
+                                                           size_t count, const char *active_id,
+                                                           octans_device_view_t *last) {
+    return octans_tray_mouse_with_kinds(devices, NULL, count, active_id, last);
 }
 
 #endif

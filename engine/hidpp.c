@@ -591,8 +591,18 @@ static int hidpp_read_identity(hidpp_channel_t *ch,
     return no_battery ? -1 : 0;
 }
 
-static int hidpp_read_v10_slot(hidpp_channel_t *ch, uint8_t slot, octans_proto_reading_t *r) {
+void octans_hidpp_set_slot_identity(octans_proto_reading_t *r, uint8_t slot, int legacy) {
+    if (r->stable_id[0]) return;
+    /* 旧协议没有设备信息功能，接收器槽位就是它的稳定实例身份。
+     * 预筛选和最终合并必须使用同一身份，且不得覆盖已读到的 HID++ 2.0 unitId。 */
+    snprintf(r->stable_id, sizeof(r->stable_id), legacy ? "hidpp10:%04x:%04x:slot%u" : "hidpp:%04x:%04x:slot%u",
+             r->vid, r->pid, (unsigned)slot);
+    if (legacy) r->merge_by_stable_id = 1;
+}
+
+static int hidpp_read_v10_slot(hidpp_channel_t *ch, uint8_t slot, int legacy, octans_proto_reading_t *r) {
     if (!ch->has_short) return 0;
+    octans_hidpp_set_slot_identity(r, slot, legacy);
     if (ch->selected && !ch->selected(ch->ctx, r)) return 0;
     /* Note: HID++ 1.0 register 0x0F is confirmed nonexistent and excluded to avoid wasted probe timeouts. */
     static const uint8_t regs[2] = {0x0Du, 0x07u};
@@ -687,23 +697,11 @@ static int hidpp_query_slot(hidpp_channel_t *ch,
         }
         /* Legacy HID++ 1.0 device behind Unifying receiver */
         if (ch->last_err_is_v10 && ch->last_err_code == 0x01u) {
-            if (hidpp_read_v10_slot(ch, slot, out)) {
-                snprintf(out->stable_id, sizeof(out->stable_id),
-                         "hidpp10:%04x:%04x:slot%u", info->vid, info->pid, (unsigned)slot);
-                return 1;
-            }
-            return 0;
+            return hidpp_read_v10_slot(ch, slot, 1, out);
         }
     }
 
-    if (!ping_ok) {
-        if (hidpp_read_v10_slot(ch, slot, out)) {
-            snprintf(out->stable_id, sizeof(out->stable_id),
-                     "hidpp10:%04x:%04x:slot%u", info->vid, info->pid, (unsigned)slot);
-            return 1;
-        }
-        return 0;
-    }
+    if (!ping_ok) return hidpp_read_v10_slot(ch, slot, 1, out);
 
     /* Read identity early to classify MOUSE / KEYBOARD / HEADSET and skip wheels/gamepads */
     if (hidpp_read_identity(ch, slot, out->name, 64, &out->kind,
@@ -789,7 +787,7 @@ static int hidpp_query_slot(hidpp_channel_t *ch,
     }
 
     if (!got_batt) {
-        if (!hidpp_read_v10_slot(ch, slot, out)) {
+        if (!hidpp_read_v10_slot(ch, slot, 0, out)) {
             return 0;
         }
     }

@@ -49,6 +49,8 @@ int octans_merge_deferred(const octans_merge_state_t *m, const char *group, unsi
 
 /** Initialize merge state. */
 void octans_merge_init(octans_merge_state_t *m);
+/** 应用与合并器相同的型号和传输方式规范化规则。 */
+void octans_merge_normalize_reading(octans_proto_reading_t *reading);
 void octans_merge_key(const octans_proto_reading_t *reading, char *out, size_t cap);
 
 /** Set/clear pinned device ID (shown first). */
@@ -63,6 +65,10 @@ void octans_merge_apply(octans_merge_state_t *m,
                         size_t count,
                         uint64_t now_ms);
 void octans_merge_apply_partial(octans_merge_state_t *m, const octans_proto_reading_t *reading, uint64_t now_ms);
+
+/** 将同一物理鼠标的最近有效缓存恢复到读数中；返回是否命中。 */
+int octans_merge_retain_mouse(const octans_merge_state_t *m, octans_proto_reading_t *reading,
+                              uint64_t now_ms, uint64_t max_age_ms);
 
 /** Apply a Barracuda reading between complete scans, without aging other slots. */
 void octans_merge_apply_barracuda(octans_merge_state_t *m, const octans_proto_reading_t *reading,
