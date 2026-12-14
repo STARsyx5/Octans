@@ -581,7 +581,8 @@ static int poll_rapoo_events(octans_engine_t *eng, const proto_entry_t *entry,
     octans_proto_init_reading_from_entry(entry, info, out);
     uint8_t buf[32];
     const int mouse = entry->variant == VAR_RAPOO_MOUSE_R7;
-    if (mouse && octans_hid_get_input_report(dev, 7, buf, dev->input_len) > 0 &&
+    const int push_only = octans_rapoo_v2_push(info->vid, info->pid);
+    if (mouse && !push_only && octans_hid_get_input_report(dev, 7, buf, dev->input_len) > 0 &&
         octans_proto_parse_rapoo(buf, dev->input_len, entry->variant, out)) {
         /* InputReport is the current snapshot. Discard buffered older events. */
         if (slot->initialized) octans_hid_drain(dev, 32);
@@ -594,7 +595,8 @@ static int poll_rapoo_events(octans_engine_t *eng, const proto_entry_t *entry,
         slot->initialized = 1;
         if (n < 0) { octans_hid_close(dev); slot->initialized = 0; break; }
         if (!n) break;
-        if (!mouse || buf[0] == 7) octans_proto_parse_rapoo(buf, (size_t)n, entry->variant, out);
+        if (push_only) octans_parse_rapoo_v2_push(buf, (size_t)n, out);
+        else if (!mouse || buf[0] == 7) octans_proto_parse_rapoo(buf, (size_t)n, entry->variant, out);
     }
     return out->valid;
 }
@@ -1640,7 +1642,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
                                             octans_proto_is_incott_mouse(info);
             int is_w8k = (g_protocols[p].variant == VAR_KB_BYTECH_W8K && !(g_protocols[p].flags & PROTO_F_WIRED));
             int is_rapoo_events = g_protocols[p].variant == VAR_RAPOO_AESCO_BA ||
-                (g_protocols[p].variant == VAR_RAPOO_MOUSE_R7 && info->pid == 0x1460 &&
+                (g_protocols[p].variant == VAR_RAPOO_MOUSE_R7 &&
+                 (info->pid == 0x1460 || octans_rapoo_v2_push(info->vid, info->pid)) &&
                  info->input_len == 19 && info->usage == 2 && !info->is_system_exclusive);
             int is_wob = g_protocols[p].variant == VAR_KB_WOB_RAINY75V2 &&
                          info->pid == 0x3071u && info->interface_num == 2 &&
@@ -2046,6 +2049,22 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
 #ifdef OCTANS_DIAG_OBSERVER
     if (poll_session) observe_readings(readings, rcount);
 #endif
+    /* #188: only debounce a silent FF30 while its receiver is still present.
+     * A complete rescan can distinguish unplugging from a missed Feature read. */
+    if (force_rescan || hp_changed) {
+        for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
+            octans_device_slot_t *s = &eng->merge.slots[i];
+            if (!s->in_use || s->view.vid != 0x248Au || s->view.pid != 0xFF30u ||
+                s->view.conn != OCTANS_CONN_DONGLE_24G || !s->poll_group[0][0]) continue;
+            size_t k = 0;
+            for (; k < eng->iface_count; ++k) {
+                const octans_hid_info_t *h = &eng->ifaces[k];
+                if (h->vid == s->view.vid && h->pid == s->view.pid &&
+                    !strcmp(h->group_key, s->poll_group[0])) break;
+            }
+            if (k == eng->iface_count) s->drop_when_missing = 1;
+        }
+    }
     octans_merge_apply(&eng->merge, readings, rcount, now_ms);
     for (size_t pos = direct_start; pos < direct_end; ++pos) readings[pos].input_group[0] = '\0';
     update_input_routes(eng, readings, rcount);

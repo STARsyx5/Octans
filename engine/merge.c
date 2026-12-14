@@ -321,6 +321,13 @@ void octans_merge_normalize_reading(octans_proto_reading_t *reading) {
     /* #173：ATK HUB 3.2.36 将有线 MI_00 误报为键盘，接收器名称也不含型号。
      * 两种记录统一为鼠标，并保留接收器原有的固定设备 ID。 */
     if (is_compx_vxe_r1_nk(reading)) reading->kind = OCTANS_DEV_MOUSE;
+    /* #189：有线 Rainy75 与 5088 接收器共用既有固定 ID。 */
+    if (reading->vid == 0x320Fu && reading->pid == 0x5055u &&
+        reading->kind == OCTANS_DEV_KEYBOARD && reading->conn == OCTANS_CONN_WIRED &&
+        (!_wcsicmp(reading->name, L"Rainy 75") || !_wcsicmp(reading->name, L"Rainy75"))) {
+        wcscpy(reading->name, L"WOB Rainy75");
+        wcscpy(reading->brand, L"WOB");
+    }
 }
 
 void octans_merge_key(const octans_proto_reading_t *r, char *out, size_t cap) {
@@ -541,6 +548,15 @@ static int debounce_razer(octans_device_slot_t *s, uint64_t now) {
         if (age < OCTANS_ASLEEP_KEEP_MS) return 1;
     }
     return age < 45000ULL;
+}
+
+static int debounce_darmoshark_telink(const octans_device_slot_t *s, uint64_t now) {
+    /* #188: the shared FF30 receiver can miss Feature 0x51 while active;
+     * debounce single missed 15s polls without masking explicit connect==0 sleep. */
+    if (s->view.vid != 0x248Au || s->view.pid != 0xFF30u ||
+        s->view.conn != OCTANS_CONN_DONGLE_24G || !s->last_valid_ms) return 0;
+    /* Never turn explicit offline into sleeping on the next silent tick. */
+    return s->view.power_state == OCTANS_PWR_OFFLINE || now - s->last_valid_ms < 45000ULL;
 }
 
 static void apply_readings(octans_merge_state_t *m,
@@ -774,11 +790,13 @@ static void apply_readings(octans_merge_state_t *m,
             if (!m->slots[i].drop_when_missing && !is_bt_id(m->slots[i].view.id) &&
                 m->slots[i].last_valid_ms > 0 &&
                 (now_ms - m->slots[i].last_valid_ms) <= OCTANS_ASLEEP_KEEP_MS) {
-                /* Rapoo 2.4G mice (passive Report 0x07 push & Gen-1 0xBA) and Razer 2.4G devices
-                 * can miss single 15s poll windows while actively moving; debounce before SLEEPING. */
+                /* Rapoo 2.4G mice (passive Report 0x07 push & Gen-1 0xBA), Razer 2.4G devices,
+                 * and Darmoshark FF30 can miss single 15s poll windows while actively
+                 * moving; debounce before SLEEPING. */
                 if (!(m->slots[i].view.vid == 0x24AEu &&
                       (now_ms - m->slots[i].last_valid_ms) < 120000ULL) &&
-                    !debounce_razer(&m->slots[i], now_ms)) {
+                    !debounce_razer(&m->slots[i], now_ms) &&
+                    !debounce_darmoshark_telink(&m->slots[i], now_ms)) {
                     m->slots[i].view.power_state = OCTANS_PWR_SLEEPING;
                 }
             } else {
