@@ -128,6 +128,7 @@ typedef struct octans_display_scope {
     size_t hidden_count;
     char hidden[OCTANS_DISPLAY_LIMIT][64];
     char keyboard[64];
+    /* 已废弃：保留供旧调用方兼容；显示目标以 pinned 和跟随状态为准。 */
     int visible_only;
     size_t visible_count;
     char visible[OCTANS_DISPLAY_LIMIT][64];

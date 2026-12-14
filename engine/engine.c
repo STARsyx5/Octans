@@ -1181,16 +1181,14 @@ static int scope_has_prefix(const octans_engine_t *eng, const char *prefix) {
 }
 
 static int has_display_target(octans_engine_t *eng) {
-    const octans_display_scope_t *scope = &eng->scope;
-    if (!eng->display_enabled || scope->panel_open) return 1;
-    if (scope->visible_only ? scope->visible_count : scope->pinned_count) return 1;
-    if (scope->follow_mask & OCTANS_FOLLOW_KEYBOARD) {
+    if (!eng->display_enabled) return 1;
+    int keyboard_active = 0;
+    if (eng->scope.follow_mask & OCTANS_FOLLOW_KEYBOARD) {
         AcquireSRWLockShared(&eng->input_lock);
-        int keyboard = find_input_route(eng, eng->keyboard_key, OCTANS_DEV_KEYBOARD) != NULL;
+        keyboard_active = find_input_route(eng, eng->keyboard_key, OCTANS_DEV_KEYBOARD) != NULL;
         ReleaseSRWLockShared(&eng->input_lock);
-        if (keyboard || scope->keyboard[0]) return 1;
     }
-    return (scope->pinned_count || (scope->follow_mask & OCTANS_FOLLOW_MOUSE)) && active_mouse_group(eng);
+    return octans_display_has_target(&eng->scope, keyboard_active, active_mouse_group(eng) != NULL);
 }
 
 static void restrict_groups(octans_engine_t *eng, int *group_hit) {
@@ -1210,7 +1208,7 @@ static void restrict_groups(octans_engine_t *eng, int *group_hit) {
         if (info->vid == OCTANS_LOGITECH_VID && info->pid != 0x0B1Cu && info->pid != 0x0AF7u) {
             int keep = (current && (eng->scope.follow_mask & OCTANS_FOLLOW_MOUSE)) ||
                        (active_keyboard_group(eng, info->group_key) && (eng->scope.follow_mask & OCTANS_FOLLOW_KEYBOARD)) ||
-                       (!eng->scope.visible_only && (scope_has_prefix(eng, "hidpp:") || scope_has_prefix(eng, "dev:046d:")));
+                       scope_has_prefix(eng, "hidpp:") || scope_has_prefix(eng, "dev:046d:");
             for (size_t slot = 0; !keep && slot < OCTANS_MAX_DEVICES; ++slot) {
                 const octans_device_slot_t *record = &eng->merge.slots[slot];
                 if (record->in_use && !strcmp(record->input_group, info->group_key))
@@ -1332,6 +1330,9 @@ static int selected_id(void *ctx, const char *id) {
         const char *active = active_mouse_group(eng);
         return allow_device(eng, id, slot->view.kind, active && !strcmp(slot->input_group, active));
     }
+    /* 缓存已被完整扫描清理时，固定目标仍须能够重新进入协议发现流程。 */
+    if (octans_id_listed(eng->scope.pinned, eng->scope.pinned_count, id))
+        return allow_device(eng, id, OCTANS_DEV_UNKNOWN, 0);
     return allow_device(eng, id, !strcmp(eng->scope.keyboard, id) ? OCTANS_DEV_KEYBOARD : OCTANS_DEV_UNKNOWN, 0);
 }
 

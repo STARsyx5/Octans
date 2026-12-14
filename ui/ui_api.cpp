@@ -850,12 +850,6 @@ void SyncDisplayScope() {
         scope.follow_mask = g_state.follow_mask;
         scope.pinned_count = g_state.pinned_count;
         memcpy(scope.pinned, g_state.pinned_ids, scope.pinned_count * sizeof(scope.pinned[0]));
-        scope.visible_only = g_state.initial_scan_done;
-        for (size_t index = 0; index < g_state.device_count; ++index) {
-            const auto &device = g_state.devices[index];
-            if (IsDevicePinned(g_state, device.id))
-                memcpy(scope.visible[scope.visible_count++], device.id, sizeof(device.id));
-        }
         if (scope.follow_mask & OCTANS_FOLLOW_KEYBOARD) {
             int selected = octans_follow_index(g_state.devices, g_state.device_count,
                                                OCTANS_DEV_KEYBOARD, g_state.active_keyboard);
@@ -1125,6 +1119,7 @@ void ActionRemoveDevice(const char *device_id) {
     }
 
     SaveUiConfig();
+    SyncDisplayScope();
     PanelOnDevicesChanged(g_state.devices, g_state.device_count);
     PanelOnPinnedChanged();
     TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
@@ -1365,6 +1360,7 @@ void ActionSetFollowMode(unsigned mask) {
     }
     g_state.follow_mask = mask;
     SaveUiConfig();
+    SyncDisplayScope();
     PanelOnPinnedChanged();
     TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
 }
@@ -1421,6 +1417,7 @@ static void HandleInput(HRAWINPUT input) {
     if (!id[0] || !strcmp(active, id) || IsDeviceHidden(g_state, id)) return;
     memcpy(active, id, sizeof(id));
     if (!(g_state.follow_mask & octans_follow_flag(kind))) return;
+    SyncDisplayScope();
     PanelOnPinnedChanged();
     TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
 }
@@ -1470,6 +1467,7 @@ void ActionTogglePinDevice(const char *device_id) {
     }
 
     SaveUiConfig();
+    SyncDisplayScope();
     PanelOnPinnedChanged();
     TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
 }
@@ -1771,6 +1769,7 @@ void ApplyDisplay(const char *id, const DisplayPrefs &prefs, unsigned fields) {
             InvalidateRect(g_state.active_menu_hwnd, nullptr, FALSE);
         }
     }
+    SyncDisplayScope();
     SyncDisplay();
 }
 

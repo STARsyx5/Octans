@@ -62,7 +62,16 @@ static inline int octans_display_allows(const octans_display_scope_t *scope, con
         return active;
     }
     if (!octans_id_listed(scope->pinned, scope->pinned_count, id)) return 0;
-    return !scope->visible_only || active || octans_id_listed(scope->visible, scope->visible_count, id);
+    /* 固定设备是持久显示目标；瞬时快照消失后仍须允许重新发现。 */
+    return 1;
+}
+
+static inline int octans_display_has_target(const octans_display_scope_t *scope,
+                                            int keyboard_active, int mouse_active) {
+    if (scope->panel_open || scope->pinned_count) return 1;
+    if ((scope->follow_mask & OCTANS_FOLLOW_KEYBOARD) &&
+        (keyboard_active || scope->keyboard[0])) return 1;
+    return (scope->follow_mask & OCTANS_FOLLOW_MOUSE) && mouse_active;
 }
 
 static inline int octans_mouse_recent(uint64_t key, uint64_t last_input, uint64_t now) {
