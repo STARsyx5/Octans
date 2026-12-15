@@ -341,6 +341,14 @@ void octans_merge_key(const octans_proto_reading_t *r, char *out, size_t cap) {
         snprintf(out, cap, "dev:373b:nkmousenanodongle");
         return;
     }
+    /* 双模接收器与有线 PID 从首次局部查询起就使用同一身份键，
+     * 避免枚举顺序改变卡片 ID、别名和固定目标。 */
+    int vxe_role = octans_vxe_compx_role(r->vid, r->pid);
+    if (vxe_role) {
+        snprintf(out, cap, "dev:3554:%s",
+                 (vxe_role == 1 || vxe_role == -1) ? "compxr1" : "compxf1");
+        return;
+    }
     if (is_exact_hidpp_unit_id(r->stable_id)) {
         /* Exact Logitech unitid (hidpp:xxxxxxxx) merges across dongle & wired cable. */
         strncpy(out, r->stable_id, cap - 1);
@@ -490,7 +498,14 @@ static int find_matching_slot(const octans_merge_state_t *m,
         size_t s_tn = extract_core_model_tokens(sname, s_tok, s_core, sizeof(s_core));
         int slot_role = octans_vxe_compx_role(s->view.vid, s->view.pid);
         if (role && slot_role) {
-            if (slot_role == role && (int)i == exact && r->pid == s->view.pid) return exact;
+            if (slot_role == role) {
+                /* 同角色读数只能按实例稳定 ID 复用槽位；模型键用于跨有线和无线配对，
+                 * 不能把第二只同型号接收器并入第一只。 */
+                if ((int)i == exact && r->pid == s->view.pid &&
+                    (!r->stable_id[0] || !s->last_stable_id[0] ||
+                     !strcmp(r->stable_id, s->last_stable_id))) return exact;
+                continue;
+            }
             if (slot_role != -role ||
                 r->conn != (role > 0 ? OCTANS_CONN_DONGLE_24G : OCTANS_CONN_WIRED) ||
                 s->view.conn != (role < 0 ? OCTANS_CONN_DONGLE_24G : OCTANS_CONN_WIRED)) continue;
@@ -827,6 +842,7 @@ static void apply_readings(octans_merge_state_t *m,
                 s->view.vid = vxe_radio[i].vid;
                 s->view.pid = vxe_radio[i].pid;
                 memcpy(s->last_stable_id, vxe_radio[i].stable_id, sizeof(s->last_stable_id));
+                memcpy(s->input_group, vxe_radio[i].input_group, sizeof(s->input_group));
             }
         }
     }

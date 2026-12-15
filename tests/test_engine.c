@@ -13428,6 +13428,43 @@ static void test_vxe_r1_wireless_wired_and_merge(void) {
     ASSERT_EQ_INT(OCTANS_CONN_WIRED, views[0].conn);
     ASSERT_TRUE(!strcmp(original, views[0].id) && !wcscmp(L"Desk", views[0].name));
 
+    /* 实际轮询会先逐个应用局部读数，两种枚举顺序必须得到同一卡片 ID。 */
+    char partial_ids[2][64] = {0};
+    octans_proto_reading_t partial_pair[2] = {rx, usb};
+    strcpy(partial_pair[0].input_group, "receiver-input");
+    strcpy(partial_pair[1].input_group, "wired-input");
+    for (int order = 0; order < 2; ++order) {
+        octans_merge_init(&m);
+        for (int step = 0; step < 2; ++step) {
+            const octans_proto_reading_t *part = &partial_pair[(order + step) % 2];
+            octans_merge_apply_partial(&m, part, 1000u + (uint64_t)step);
+        }
+        ASSERT_EQ_INT(1, (int)octans_merge_export(&m, views, 4));
+        octans_merge_apply(&m, partial_pair, 2, 3000);
+        ASSERT_EQ_INT(1, (int)octans_merge_export(&m, views, 4));
+        ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, views[0].conn);
+        ASSERT_EQ_INT(rx.pid, views[0].pid);
+        ASSERT_EQ_INT(75, views[0].battery_percent);
+        ASSERT_EQ_INT(OCTANS_PWR_CHARGING, views[0].power_state);
+        strcpy(partial_ids[order], views[0].id);
+        ASSERT_TRUE(!strcmp(partial_ids[order], "dev:3554:compxr1"));
+        ASSERT_TRUE(!strcmp(m.slots[0].input_group, "receiver-input"));
+        octans_proto_reading_t cached = partial_pair[0];
+        ASSERT_TRUE(octans_merge_retain_mouse(&m, &cached, 4000, 5000));
+        ASSERT_EQ_INT(75, cached.battery_percent);
+    }
+    ASSERT_TRUE(!strcmp(partial_ids[0], partial_ids[1]));
+
+    /* 同型号第二只接收器使用相同模型键，但必须凭稳定 ID 保持独立。 */
+    octans_merge_init(&m);
+    octans_proto_reading_t second_rx = rx;
+    strcpy(second_rx.stable_id, "3554:rx_second");
+    second_rx.battery_percent = 17;
+    octans_merge_apply_partial(&m, &second_rx, 1000);
+    octans_merge_apply_partial(&m, &rx, 1001);
+    ASSERT_EQ_INT(2, (int)octans_merge_export(&m, views, 4));
+    ASSERT_TRUE(views[0].battery_percent == 17 || views[1].battery_percent == 17);
+
     /* Two identical receiver names, swapped order. A third ambiguous USB
      * reading must not replace either receiver's battery or alias. */
     octans_merge_init(&m);
