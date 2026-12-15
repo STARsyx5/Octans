@@ -96,6 +96,7 @@ int octans_engine_note_input(octans_engine_t *eng, uint64_t key, octans_device_k
 void octans_engine_enable_input(octans_engine_t *eng);
 int octans_engine_set_display(octans_engine_t *eng, const octans_display_scope_t *scope);
 void octans_engine_sync_display(octans_engine_t *eng);
+uint32_t octans_engine_wait(octans_engine_t *eng, void *wake_event, uint32_t wait_ms);
 
 /* Service the tray's Barracuda transactions between regular scans, on the polling thread. */
 uint32_t octans_engine_barracuda_wait(const octans_engine_t *eng, uint32_t normal_wait_ms);

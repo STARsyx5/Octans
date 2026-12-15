@@ -1,0 +1,56 @@
+#include "mouse_history.h"
+
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+
+static int history_key(const octans_proto_reading_t *reading, wchar_t key[32]) {
+    if (reading->kind != OCTANS_DEV_MOUSE || !reading->input_group[0] || !reading->vid ||
+        reading->asleep || reading->offline || reading->power_state == OCTANS_PWR_OFFLINE ||
+        reading->power_state == OCTANS_PWR_SLEEPING) return 0;
+    if (octans_rapoo_air_max_model(reading->vid, reading->pid) &&
+        !strncmp(reading->stable_id, "rapoo:", 6))
+        return swprintf(key, 32, L"%hs", reading->stable_id) > 0;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const char *next = reading->input_group; *next; ++next)
+        hash = (hash ^ (uint8_t)*next) * UINT64_C(1099511628211);
+    return swprintf(key, 32, L"%04x-%04x-%016llx", reading->vid, reading->pid,
+                    (unsigned long long)hash) > 0;
+}
+
+int octans_mouse_history_save(const wchar_t *path, const octans_proto_reading_t *reading, uint32_t now_s) {
+    wchar_t key[32], value[32];
+    if (!path || !*path || !now_s || !reading->valid || reading->cached_reading ||
+        reading->battery_percent < 0 || reading->battery_percent > 100 || !history_key(reading, key)) return 0;
+    swprintf(value, 32, L"%u %d %u", now_s, reading->battery_percent, reading->is_estimated);
+    return WritePrivateProfileStringW(L"Mouse", key, value, path) != 0;
+}
+
+int octans_mouse_history_restore(const wchar_t *path, const octans_merge_state_t *merge,
+                                 octans_proto_reading_t *reading, uint64_t now_ms, uint32_t now_s) {
+    wchar_t key[32], value[32];
+    if (!now_s || reading->battery_percent >= 0 || !history_key(reading, key)) return 0;
+    if (octans_merge_retain_mouse(merge, reading, now_ms, UINT64_MAX)) {
+        uint64_t age = (now_ms - reading->cached_tick_ms) / 1000u;
+        if (!reading->cached_at_s && age < now_s) reading->cached_at_s = now_s - (uint32_t)age;
+    } else {
+        if (!path || !*path) return 0;
+        DWORD length = GetPrivateProfileStringW(L"Mouse", key, L"", value, 32, path);
+        unsigned stamp, percent, estimated;
+        wchar_t extra;
+        if (!length || length >= 31 || swscanf(value, L"%10u %3u %1u%lc", &stamp, &percent,
+                                               &estimated, &extra) != 3 ||
+            !stamp || stamp > now_s || percent > 100 || estimated > 1) return 0;
+        uint64_t age_ms = (uint64_t)(now_s - stamp) * 1000u;
+        reading->cached_tick_ms = age_ms < now_ms ? now_ms - age_ms : 0;
+        reading->cached_at_s = stamp;
+        reading->battery_percent = (int8_t)percent;
+        reading->is_estimated = (uint8_t)estimated;
+        reading->valid = 1;
+        reading->link_online = 1;
+        reading->cached_reading = 1;
+    }
+    reading->power_state = OCTANS_PWR_UNKNOWN;
+    return 1;
+}

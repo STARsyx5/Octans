@@ -24,6 +24,7 @@
 #include "../engine/diag.h"
 #include "../engine/poll_schedule.h"
 #include "../engine/mouse_probe.h"
+#include "../engine/mouse_history.h"
 #include "../include/octans_textbuf.h"
 #include "../include/octans_fb_fmt.h"
 #include "../include/octans_agent_prompt.h"
@@ -9079,6 +9080,197 @@ static void test_vgn_rapoo_active_interfaces(void) {
     ASSERT_EQ_INT(OCTANS_PWR_CHARGING, reading.power_state);
 }
 
+static void test_mouse_history(void) {
+    wchar_t folder[MAX_PATH], path[MAX_PATH];
+    DWORD length = GetCurrentDirectoryW(MAX_PATH, folder);
+    int created = length && length < MAX_PATH && GetTempFileNameW(folder, L"oct", 0, path);
+    if (!created) {
+        fprintf(stderr, "临时文件创建失败：length=%lu error=%lu\n", length, GetLastError());
+        fflush(stderr);
+    }
+    ASSERT_TRUE(created);
+    if (!created) return;
+    octans_merge_state_t merge = {0};
+    octans_proto_reading_t empty;
+    octans_reading_init(&empty);
+    empty.kind = OCTANS_DEV_MOUSE;
+    empty.vid = 0x24ae;
+    empty.pid = 0x1b13;
+    empty.conn = OCTANS_CONN_DONGLE_24G;
+    empty.valid = empty.link_online = 1;
+    strcpy(empty.input_group, "receiver-a");
+    strcpy(empty.stable_id, "24ae:receiver-a");
+    wcscpy(empty.name, L"Rapoo VT2S Air MAX V2");
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &empty, 1000, 100000));
+    octans_merge_apply(&merge, &empty, 1, 1000);
+    ASSERT_EQ_INT(-1, merge.slots[0].view.battery_percent);
+    ASSERT_TRUE(!merge.slots[0].view.updated_ms && !merge.slots[0].last_valid_ms);
+
+    octans_proto_reading_t live = empty;
+    live.battery_percent = 83;
+    live.power_state = OCTANS_PWR_CHARGING;
+    ASSERT_TRUE(octans_mouse_history_save(path, &live, 100001));
+    octans_merge_apply(&merge, &live, 1, 2000);
+    octans_proto_reading_t cached = empty;
+    ASSERT_TRUE(octans_mouse_history_restore(NULL, &merge, &cached, 363000, 100362));
+    ASSERT_EQ_INT(83, cached.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_UNKNOWN, cached.power_state);
+    ASSERT_TRUE(cached.cached_reading && !cached.is_estimated && cached.cached_at_s == 100001);
+    ASSERT_TRUE(!octans_mouse_history_save(path, &cached, 100362));
+    octans_merge_apply(&merge, &cached, 1, 363000);
+    ASSERT_TRUE(merge.slots[0].view.updated_ms == 2000 && merge.slots[0].last_valid_ms == 2000);
+    ASSERT_TRUE(merge.slots[0].view.cached_at_s == 100001);
+    octans_merge_apply(&merge, NULL, 0, 364000);
+    ASSERT_TRUE(!merge.slots[0].in_use);
+
+    octans_merge_init(&merge);
+    octans_proto_reading_t retry = empty;
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &retry, 500, 100000));
+    retry.asleep = 1;
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &retry, 500, 101000));
+    retry.asleep = 0;
+    retry.offline = 1;
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &retry, 500, 101000));
+    retry = empty;
+    strcpy(retry.input_group, "receiver-b");
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &retry, 500, 101000));
+    retry.battery_percent = 0;
+    ASSERT_TRUE(octans_mouse_history_save(path, &retry, 100900));
+    retry.battery_percent = -1;
+    ASSERT_TRUE(octans_mouse_history_restore(path, &merge, &retry, 500, 101000));
+    ASSERT_EQ_INT(0, retry.battery_percent);
+    retry = empty;
+    retry.pid = 0x1b0f;
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &retry, 500, 101000));
+    retry = empty;
+    ASSERT_TRUE(octans_mouse_history_restore(path, &merge, &retry, 500, 101000));
+    ASSERT_EQ_INT(83, retry.battery_percent);
+    octans_merge_apply_partial(&merge, &retry, 500);
+    ASSERT_TRUE(!merge.slots[0].view.updated_ms && merge.slots[0].view.cached_at_s == 100001);
+    live.battery_percent = 67;
+    live.power_state = OCTANS_PWR_DISCHARGING;
+    octans_proto_reading_t pair[] = {live, retry};
+    octans_merge_apply(&merge, pair, 2, 600);
+    ASSERT_EQ_INT(67, merge.slots[0].view.battery_percent);
+    ASSERT_TRUE(!merge.slots[0].view.cached_at_s && merge.slots[0].view.updated_ms == 600);
+
+    octans_hid_info_t info = {
+        .vid = 0x24AE, .pid = 0x4B13, .interface_num = 1, .usage_page = 0xFF00, .usage = 2,
+        .input_len = 19, .output_len = 19, .serial = L"0001-TEST01", .group_key = "usb"
+    };
+    octans_proto_reading_t wired, radio;
+    const uint8_t usb_report[19] = {7, 0x42, 1, 0x40, 6, 0x40, 6, 2, 100, 0, 3, 0x84, 0, 0x13, 0x4B, 0x10, 2, 4, 0};
+    octans_proto_init_reading_from_entry(octans_proto_preferred_mouse(&info), &info, &wired);
+    ASSERT_TRUE(octans_parse_rapoo_v2_push(usb_report, 19, &wired));
+    ASSERT_EQ_INT(OCTANS_CONN_WIRED, wired.conn);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, wired.power_state);
+    ASSERT_TRUE(octans_mouse_history_save(path, &wired, 101001));
+    info.pid = 0x1B13;
+    strcpy(info.group_key, "receiver");
+    octans_proto_init_reading_from_entry(octans_proto_preferred_mouse(&info), &info, &radio);
+    ASSERT_TRUE(!strcmp(wired.stable_id, radio.stable_id));
+    octans_merge_init(&merge);
+    ASSERT_TRUE(octans_mouse_history_restore(path, &merge, &radio, 8000, 101004));
+    ASSERT_EQ_INT(100, radio.battery_percent);
+    ASSERT_TRUE(radio.cached_tick_ms == 5000 && radio.cached_at_s == 101001);
+    ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, radio.conn);
+    octans_proto_init_reading_from_entry(octans_proto_preferred_mouse(&info), &info, &radio);
+    radio.valid = 1;
+    radio.battery_percent = 91;
+    radio.power_state = OCTANS_PWR_DISCHARGING;
+    for (int order = 0; order < 2; ++order) {
+        octans_merge_init(&merge);
+        pair[order] = wired;
+        pair[1 - order] = radio;
+        octans_merge_apply(&merge, pair, 2, 10000);
+        ASSERT_EQ_INT(1, octans_merge_export(&merge, NULL, 0));
+        ASSERT_EQ_INT(OCTANS_CONN_WIRED, merge.slots[0].view.conn);
+        ASSERT_EQ_INT(100, merge.slots[0].view.battery_percent);
+        ASSERT_EQ_INT(OCTANS_PWR_CHARGING, merge.slots[0].view.power_state);
+    }
+    wcscpy(info.serial, L"0001-TEST02");
+    octans_proto_init_reading_from_entry(octans_proto_preferred_mouse(&info), &info, &radio);
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &radio, 11000, 101005));
+    radio.valid = 1;
+    radio.battery_percent = 49;
+    octans_merge_apply_partial(&merge, &radio, 11000);
+    ASSERT_EQ_INT(2, octans_merge_export(&merge, NULL, 0));
+
+    /* 完整批量轮询中，两只不同序列号的同型号接收器与各自有线读数也不能串卡。 */
+    octans_proto_reading_t wired_second = wired;
+    octans_proto_reading_t radio_second = radio;
+    strcpy(radio_second.input_group, "receiver-second");
+    radio_second.battery_percent = 49;
+    octans_proto_init_reading_from_entry(octans_proto_preferred_mouse(&info), &info, &wired_second);
+    wired_second.valid = 1;
+    wired_second.battery_percent = 63;
+    wired_second.power_state = OCTANS_PWR_CHARGING;
+    memcpy(wired_second.input_group, info.group_key, sizeof(wired_second.input_group));
+    octans_proto_reading_t two_mice[] = {wired, radio_second, radio, wired_second};
+    for (int order = 0; order < 2; ++order) {
+        octans_merge_init(&merge);
+        if (order) {
+            octans_proto_reading_t reversed[] = {wired_second, radio, radio_second, wired};
+            memcpy(two_mice, reversed, sizeof(reversed));
+        }
+        octans_merge_apply(&merge, two_mice, 4, 12000);
+        octans_device_view_t pair_views[4] = {0};
+        ASSERT_EQ_INT(2, (int)octans_merge_export(&merge, pair_views, 4));
+        int first_battery = -1, second_battery = -1;
+        for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
+            if (!merge.slots[i].in_use) continue;
+            if (!strcmp(merge.slots[i].last_stable_id, wired.stable_id))
+                first_battery = merge.slots[i].view.battery_percent;
+            if (!strcmp(merge.slots[i].last_stable_id, wired_second.stable_id))
+                second_battery = merge.slots[i].view.battery_percent;
+        }
+        ASSERT_EQ_INT(100, first_battery);
+        ASSERT_EQ_INT(63, second_battery);
+        ASSERT_TRUE(pair_views[0].battery_percent != pair_views[1].battery_percent);
+    }
+    ASSERT_TRUE(DeleteFileW(path));
+}
+
+static void test_hid_lock_wait_cancel(void) {
+    HANDLE mutex = CreateMutexW(NULL, FALSE, NULL);
+    /* 零计数信号量用于稳定模拟竞争；互斥锁允许同线程重入，不能用于超时测试。 */
+    HANDLE unavailable = CreateSemaphoreW(NULL, 0, 1, NULL);
+    HANDLE wake = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ASSERT_TRUE(mutex && unavailable && wake && stop);
+    if (!mutex || !unavailable || !wake || !stop) {
+        if (mutex) CloseHandle(mutex);
+        if (unavailable) CloseHandle(unavailable);
+        if (wake) CloseHandle(wake);
+        if (stop) CloseHandle(stop);
+        return;
+    }
+    octans_hid_set_stop_event(stop);
+    SetEvent(wake);
+    int acquired = 1;
+    ASSERT_EQ_INT(WAIT_OBJECT_0, octans_hid_lock_wait(unavailable, wake, 1000, &acquired));
+    ASSERT_TRUE(!acquired);
+    ResetEvent(wake);
+    ResetEvent(stop);
+    acquired = 0;
+    ASSERT_EQ_INT(WAIT_TIMEOUT, octans_hid_lock_wait(unavailable, wake, 10, &acquired));
+    ASSERT_TRUE(!acquired);
+    SetEvent(stop);
+    acquired = 0;
+    ASSERT_EQ_INT(WAIT_OBJECT_0, octans_hid_lock_wait(unavailable, wake, 1000, &acquired));
+    ASSERT_TRUE(!acquired);
+    octans_hid_set_stop_event(NULL);
+    ResetEvent(stop);
+    CloseHandle(unavailable);
+    acquired = 0;
+    ASSERT_EQ_INT(WAIT_OBJECT_0, octans_hid_lock_wait(mutex, NULL, 0, &acquired));
+    ASSERT_TRUE(acquired);
+    ASSERT_TRUE(ReleaseMutex(mutex));
+    CloseHandle(stop);
+    CloseHandle(wake);
+    CloseHandle(mutex);
+}
+
 static void test_rapoo_air_max_receivers(void) {
     const struct {
         uint16_t wireless, wired;
@@ -9110,13 +9302,10 @@ static void test_rapoo_air_max_receivers(void) {
             char id[64];
             octans_merge_key(&reading, id, sizeof(id));
             ASSERT_TRUE(!strcmp(id, models[index].id));
-            if (!wired) {
-                ASSERT_TRUE(octans_proto_parse_rapoo(models[index].report, sizeof(models[index].report),
-                                                    entry->variant, &reading));
-                ASSERT_EQ_INT(100, reading.battery_percent);
-                ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, reading.power_state);
-                ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, reading.conn);
-            }
+            ASSERT_TRUE(octans_parse_rapoo_v2_push(models[index].report, sizeof(models[index].report), &reading));
+            ASSERT_EQ_INT(100, reading.battery_percent);
+            ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, reading.power_state);
+            ASSERT_EQ_INT(wired ? OCTANS_CONN_WIRED : OCTANS_CONN_DONGLE_24G, reading.conn);
             info.usage = 14;
             ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
             info.usage = 1;
@@ -9226,6 +9415,12 @@ static void test_input_follow_and_idle(void) {
     ASSERT_TRUE(!octans_mouse_recent(0, 1000, 1001));
     ASSERT_TRUE(octans_mouse_recent(key, 1000, 60999));
     ASSERT_TRUE(!octans_mouse_recent(key, 1000, 61000));
+    ASSERT_EQ_INT(51500, octans_mouse_listen_remaining(9500, 1000, 301000));
+    ASSERT_EQ_INT(39594, octans_mouse_listen_remaining(21406, 1000, 301000));
+    ASSERT_EQ_INT(250, octans_mouse_listen_remaining(21406, 1000, 21656));
+    ASSERT_EQ_INT(0, octans_mouse_listen_remaining(21656, 1000, 21656));
+    ASSERT_EQ_INT(0, octans_mouse_listen_remaining(61000, 1000, 301000));
+    ASSERT_EQ_INT(59000, octans_mouse_listen_remaining(61000, 60000, 301000));
     ASSERT_TRUE(octans_mouse_visible(&devices[2], ""));
     ASSERT_TRUE(!octans_mouse_visible(devices, ""));
     ASSERT_TRUE(!octans_mouse_visible(devices, "pong"));
@@ -13564,6 +13759,8 @@ int main(void) {
     test_atk_scyrox_receivers();
     test_k5_active_interface();
     test_vgn_rapoo_active_interfaces();
+    test_mouse_history();
+    test_hid_lock_wait_cancel();
     test_rapoo_air_max_receivers();
     test_input_follow_and_idle();
     test_tray_last_mouse();

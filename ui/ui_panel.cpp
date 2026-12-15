@@ -8,6 +8,7 @@
 #include "ui_taskbar.h"
 #include <mmsystem.h>
 #include <stdio.h>
+#include <time.h>
 
 namespace octans_ui {
 
@@ -698,6 +699,13 @@ static void FormatSubLabel(const octans_device_view_t &d, wchar_t *buf, size_t c
         buf[cap - 1] = L'\0';
         return;
     }
+    if (d.cached_at_s && d.battery_percent >= 0) {
+        *semantic_kind = 3;
+        if (conn[0]) _snwprintf(buf, cap - 1, L"%ls \u00b7 %ls", conn, Tr(STR_LAST_READING));
+        else wcsncpy(buf, Tr(STR_LAST_READING), cap - 1);
+        buf[cap - 1] = L'\0';
+        return;
+    }
     /* Multi-part battery (earbuds + charging case): the sub-label keeps carrying the connection
      * type like every other card, and the component levels are appended only when the buds
      * actually broadcast them (the case stays silent while the lid is closed). */
@@ -823,9 +831,10 @@ static void FormatTooltipDetail(const octans_device_view_t &d, wchar_t *buf, siz
     if (d.is_estimated) {
         append(Tr(STR_VOLTAGE_EST));
     }
-    if (d.updated_ms > 0) {
-        uint64_t now = GetTickCount64();
-        uint64_t age_s = (now > d.updated_ms) ? ((now - d.updated_ms) / 1000ULL) : 0ULL;
+    if (d.updated_ms > 0 || d.cached_at_s) {
+        uint64_t now = d.cached_at_s ? static_cast<uint64_t>(time(nullptr)) : GetTickCount64();
+        uint64_t sample = d.cached_at_s ? d.cached_at_s : d.updated_ms;
+        uint64_t age_s = now > sample ? (now - sample) / (d.cached_at_s ? 1u : 1000u) : 0;
         wchar_t ab[40] = {};
         if (age_s < 5) {
             wcsncpy(ab, Tr(STR_UPDATED_NOW), 39);

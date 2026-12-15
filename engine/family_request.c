@@ -6,6 +6,7 @@
 #define OCTANS_PROTOTABLE_IMPL
 #include "family_request.h"
 #include "proto_obf.h"
+#include "octans_input.h"
 #include "../core/hid_dev.h"
 #include "../core/hid_parse.h"
 
@@ -1253,7 +1254,9 @@ void octans_proto_build_rapoo_gen1_ba(uint8_t out33[33]) {
 int octans_parse_rapoo_v2_push(const uint8_t *buf, size_t len, octans_proto_reading_t *out) {
     if (!buf || !out || len < 9u || buf[0] != 7u || !octans_rapoo_v2_push(out->vid, out->pid)) return 0;
     if (!octans_proto_parse_rapoo(buf, len, VAR_RAPOO_MOUSE_R7, out)) return 0;
-    out->conn = out->pid == 0x465Bu ? OCTANS_CONN_WIRED : OCTANS_CONN_DONGLE_24G;
+    uint16_t model = octans_rapoo_air_max_model(out->vid, out->pid);
+    out->conn = (out->pid == 0x465Bu || (model && out->pid != model))
+                ? OCTANS_CONN_WIRED : OCTANS_CONN_DONGLE_24G;
     return 1;
 }
 
@@ -7038,7 +7041,13 @@ static void init_reading_from_entry(const proto_entry_t *e,
         } else {
             copy_ascii_to_wide(r->name, 64, e->name);
         }
-        snprintf(r->stable_id, sizeof(r->stable_id), "%04x:%s", info->vid, info->group_key);
+        uint16_t model = octans_rapoo_air_max_model(info->vid, info->pid);
+        if (model && wcslen(info->serial) == 11 && info->serial[4] == L'-') {
+            snprintf(r->stable_id, sizeof(r->stable_id), "rapoo:%04x:%016llx", model,
+                     (unsigned long long)octans_input_key(info->serial));
+        } else {
+            snprintf(r->stable_id, sizeof(r->stable_id), "%04x:%s", info->vid, info->group_key);
+        }
     }
     /* #172 includes a working original Rainy 75 wired capture. Keep its
      * existing transport and stable ID, and pair it with the 5088 card. */

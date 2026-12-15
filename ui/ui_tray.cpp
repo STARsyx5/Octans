@@ -1291,7 +1291,7 @@ void TraySyncAll(
     for (size_t s = 0; s < matched_count; ++s) {
         const auto &dev = *matched[s];
         BuildPinnedDeviceTooltip(tips[s], 128, dev);
-        if (matched[s] == &st.last_mouse && dev.battery_percent >= 0) {
+        if ((matched[s] == &st.last_mouse || dev.cached_at_s) && dev.battery_percent >= 0) {
             size_t used = wcslen(tips[s]);
             _snwprintf(tips[s] + used, 127 - used, L"\n%ls", Tr(STR_LAST_READING));
             tips[s][127] = L'\0';

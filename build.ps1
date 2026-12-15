@@ -101,6 +101,7 @@ $engineSources = @(
     "engine\user_rules.c",
     "engine\broad_scan.c",
     "engine\merge.c",
+    "engine\mouse_history.c",
     "engine\diag.c",
     "engine\engine.c"
 )

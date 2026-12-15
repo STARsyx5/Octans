@@ -737,7 +737,7 @@ static void EvaluateLowBatteryAlerts() {
 
     for (size_t i = 0; i < g_state.device_count && i < MAX_DEVICES; ++i) {
         const octans_device_view_t &d = g_state.devices[i];
-        if (!d.id[0]) continue;
+        if (!d.id[0] || d.cached_at_s) continue;
         auto *latch = FindOrCreateAlertLatch(d.id);
         if (!latch) continue;
 

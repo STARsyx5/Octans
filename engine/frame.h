@@ -42,12 +42,21 @@ typedef struct octans_proto_reading {
     uint8_t battery_parts;   /**< 1 when the three component levels above are meaningful. */
     uint8_t merge_by_stable_id; /**< Use the receiver identity when the model name depends on a live reply. */
     uint8_t cached_reading;     /**< 1 when re-emitting cached state on a silent tick (preserve updated_ms). */
+    uint32_t cached_at_s;
+    uint64_t cached_tick_ms;
     /* Worker-only routing for independently scheduled physical devices.
        Never exported in the UI snapshot or persisted in preferences. */
     char poll_group[64];
     uint16_t poll_channel;
     char source_tag[32];     /**< Diagnostic protocol tag */
 } octans_proto_reading_t;
+
+static inline uint16_t octans_rapoo_air_max_model(uint16_t vid, uint16_t pid) {
+    if (vid != 0x24AEu) return 0;
+    if (pid == 0x1B13u || pid == 0x4B13u) return 0x1B13u;
+    if (pid == 0x1B0Fu || pid == 0x4B0Fu) return 0x1B0Fu;
+    return 0;
+}
 
 /** XOR bytes[start..end] inclusive (e.g. Razer90 bytes[2..87]). */
 uint8_t octans_crc_xor(const uint8_t *data, size_t start, size_t end);

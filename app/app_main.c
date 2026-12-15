@@ -422,7 +422,8 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
         if (retry_at && retry_at < app->poll_sched.next_poll_ms)
             normal_wait_ms = retry_at <= now_ms ? 0 : (DWORD)(retry_at - now_ms);
         const DWORD wait_ms = octans_engine_barracuda_wait(app->eng, normal_wait_ms);
-        const DWORD wait_rc = octans_hid_paused() ? WAIT_OBJECT_0 : WaitForSingleObject(app->wake_event, wait_ms);
+        const DWORD wait_rc = octans_hid_paused() ? WAIT_OBJECT_0 :
+                              octans_engine_wait(app->eng, app->wake_event, wait_ms);
         if (octans_hid_paused()) {
             retry_at = 0;
             if (!wait_for_resume(app)) break;

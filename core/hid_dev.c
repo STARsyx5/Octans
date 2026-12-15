@@ -66,6 +66,24 @@ uint32_t octans_hid_wait(void *completion, uint32_t timeout) {
     return WaitForMultipleObjects(2, events, FALSE, timeout);
 }
 
+int octans_hid_lock_wait(void *mutex, void *wake_event, uint32_t timeout_ms, int *acquired) {
+    if (acquired) *acquired = 0;
+    if (!mutex) return octans_hid_wait(wake_event, timeout_ms);
+    HANDLE events[3];
+    DWORD count = 0;
+    events[count++] = mutex;
+    if (wake_event) events[count++] = wake_event;
+    if (stop_event) events[count++] = stop_event;
+    DWORD result = WaitForMultipleObjects(count, events, FALSE, timeout_ms);
+    if (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED) {
+        if (acquired) *acquired = 1;
+        return result;
+    }
+    if (wake_event && result == WAIT_OBJECT_0 + 1) return WAIT_OBJECT_0;
+    if (stop_event && result == WAIT_OBJECT_0 + count - 1) return WAIT_OBJECT_0;
+    return result;
+}
+
 int octans_hid_open(const wchar_t *path, int want_write, int want_read, octans_hid_dev_t *out) {
     if (!path || !out) return -1;
     memset(out, 0, sizeof(*out));
@@ -301,7 +319,8 @@ int octans_hid_write_output_intr_only(octans_hid_dev_t *dev, const uint8_t *buf,
     return octans_hid_write_output_intr_timed(dev, buf, len, 250u);
 }
 
-static int hid_read_input_impl(octans_hid_dev_t *dev, uint8_t *buf, size_t cap, uint32_t timeout_ms) {
+static int hid_read_input_impl(octans_hid_dev_t *dev, uint8_t *buf, size_t cap, uint32_t timeout_ms,
+                               HANDLE wake_event, int *interrupted) {
     if (!dev || !dev->can_read || dev->h_read == INVALID_HANDLE_VALUE || !dev->h_event || !buf || cap == 0) {
         return -1;
     }
@@ -326,7 +345,10 @@ static int hid_read_input_impl(octans_hid_dev_t *dev, uint8_t *buf, size_t cap, 
         return -1;
     }
 
-    DWORD wait_rc = octans_hid_wait(dev->h_event, timeout_ms > 0 ? timeout_ms : 1);
+    HANDLE events[] = {dev->h_event, wake_event, stop_event};
+    DWORD wait_rc = wake_event ? WaitForMultipleObjects(stop_event ? 3 : 2, events, FALSE, timeout_ms)
+                               : octans_hid_wait(dev->h_event, timeout_ms > 0 ? timeout_ms : 1);
+    if (interrupted && wake_event && wait_rc == WAIT_OBJECT_0 + 1) *interrupted = 1;
     if (wait_rc == WAIT_OBJECT_0) {
         if (GetOverlappedResult(dev->h_read, &ov, &bytes_read, FALSE)) {
             return (int)bytes_read;
@@ -344,8 +366,14 @@ static int hid_read_input_impl(octans_hid_dev_t *dev, uint8_t *buf, size_t cap, 
 }
 
 int octans_hid_read_input(octans_hid_dev_t *dev, uint8_t *buf, size_t cap, uint32_t timeout_ms) {
-    int n = hid_read_input_impl(dev, buf, cap, timeout_ms);
-    return read_result(dev, "ReadFile", -1, buf, n);
+    return octans_hid_wait_input(dev, buf, cap, timeout_ms, NULL, NULL);
+}
+
+int octans_hid_wait_input(octans_hid_dev_t *dev, uint8_t *buf, size_t cap, uint32_t timeout_ms,
+                          void *wake_event, int *interrupted) {
+    if (interrupted) *interrupted = 0;
+    int count = hid_read_input_impl(dev, buf, cap, timeout_ms, wake_event, interrupted);
+    return read_result(dev, "ReadFile", -1, buf, count);
 }
 
 void octans_hid_drain(octans_hid_dev_t *dev, int max_packets) {

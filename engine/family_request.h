@@ -492,7 +492,7 @@ const proto_entry_t *octans_proto_preferred_mouse(const octans_hid_info_t *info)
 
 static inline int octans_rapoo_v2_push(uint16_t vid, uint16_t pid) {
     return vid == 0x24AEu && (pid == 0x145Bu || pid == 0x465Bu || pid == 0x1B11u ||
-                              pid == 0x1B0Fu || pid == 0x4B0Fu || pid == 0x1B13u || pid == 0x4B13u);
+                              octans_rapoo_air_max_model(vid, pid));
 }
 
 int octans_parse_rapoo_v2_push(const uint8_t *buf, size_t len, octans_proto_reading_t *out);

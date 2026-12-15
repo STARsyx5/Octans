@@ -23,6 +23,7 @@
 #include "airpods.h"
 #include "../core/ble_adverts.h"
 #include "merge.h"
+#include "mouse_history.h"
 #include "mouse_probe.h"
 #include "prototable.h"
 #include "user_rules.h"
@@ -32,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wchar.h>
 
 #ifdef OCTANS_DIAG_OBSERVER
@@ -108,6 +110,7 @@ struct octans_engine {
     uint64_t mouse_key;
     uint64_t mouse_time;
     uint64_t mouse_retry_ms;
+    char rapoo_wait_group[64];
     uint64_t recent_keys[OCTANS_MAX_DEVICES];
     uint64_t recent_times[OCTANS_MAX_DEVICES];
     int mouse_asleep;
@@ -118,6 +121,7 @@ struct octans_engine {
     int quit_requested;
     wchar_t ini_path[MAX_PATH];
     wchar_t devices_ini_path[MAX_PATH];
+    wchar_t mouse_history_path[MAX_PATH];
     octans_user_rule_t user_rules[OCTANS_MAX_USER_RULES];
     size_t user_rule_count;
     octans_broad_cache_t broad_cache;
@@ -488,6 +492,7 @@ void octans_engine_reload_rules(octans_engine_t *eng) {
 
 void octans_engine_drop_listeners(octans_engine_t *eng) {
     if (!eng) return;
+    eng->rapoo_wait_group[0] = '\0';
     for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
         octans_hid_close(&eng->sc900_sessions[i].dev);
         octans_hid_close(&eng->input_sessions[i].dev);
@@ -1018,6 +1023,13 @@ static void poll_gamepad_fallback(const octans_engine_t *eng, const int *claimed
 
 void octans_engine_enable_input(octans_engine_t *eng) {
     eng->input_enabled = 1;
+    wchar_t base[MAX_PATH];
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (length && length < MAX_PATH - 32) {
+        swprintf(eng->mouse_history_path, MAX_PATH, L"%ls\\Octans", base);
+        CreateDirectoryW(eng->mouse_history_path, NULL);
+        swprintf(eng->mouse_history_path, MAX_PATH, L"%ls\\Octans\\mouse-history.ini", base);
+    }
 }
 
 static input_route_t *find_input_route(octans_engine_t *eng, uint64_t key, octans_device_kind_t kind) {
@@ -1158,12 +1170,12 @@ static void update_input_routes(octans_engine_t *eng, const octans_proto_reading
             const octans_proto_reading_t *reading = &readings[pos];
             if (reading->kind != OCTANS_DEV_MOUSE || strcmp(reading->input_group, route->group)) continue;
             eng->mouse_asleep = reading->asleep || reading->offline;
-            if (eng->mouse_asleep || reading->cached_reading || reading->battery_percent < 0) {
-                uint32_t delay = eng->mouse_retry_ms ? interval_for(eng, route->id) : 5000u;
-                eng->mouse_retry_ms = GetTickCount64() + delay;
-            } else {
-                eng->mouse_retry_ms = 0;
-            }
+            int missed = eng->mouse_asleep || reading->cached_reading || reading->battery_percent < 0;
+            int listen = missed && !eng->mouse_asleep && octans_rapoo_air_max_model(reading->vid, reading->pid);
+            eng->mouse_retry_ms = missed && !listen && !eng->mouse_retry_ms ? GetTickCount64() + 5000u : 0;
+            eng->rapoo_wait_group[0] = '\0';
+            if (listen)
+                memcpy(eng->rapoo_wait_group, route->group, sizeof(eng->rapoo_wait_group));
             eng->mouse_pending = 0;
         }
     }
@@ -1239,17 +1251,99 @@ static void pause_mouse_group(octans_engine_t *eng, const char *group) {
     }
 }
 
-static int retain_active_mouse(octans_engine_t *eng, octans_proto_reading_t *reading) {
-    uint64_t max_age_ms = OCTANS_MOUSE_IDLE_MS;
-    for (size_t index = 0; index < OCTANS_MAX_DEVICES; ++index) {
-        const octans_device_slot_t *slot = &eng->merge.slots[index];
-        if (slot->in_use && !strcmp(slot->input_group, reading->input_group) &&
-            slot->view.vid == reading->vid && slot->view.pid == reading->pid) {
-            max_age_ms += interval_for(eng, slot->view.id);
+static void resolve_mouse_battery(octans_engine_t *eng, octans_proto_reading_t *reading) {
+    if (!eng->input_enabled || reading->kind != OCTANS_DEV_MOUSE || reading->asleep ||
+        reading->offline || reading->cached_reading || !reading->input_group[0]) return;
+    if (reading->battery_percent >= 0) {
+        octans_mouse_history_save(eng->mouse_history_path, reading, (uint32_t)time(NULL));
+        return;
+    }
+    const char *active = active_mouse_group(eng);
+    if (active && !strcmp(active, reading->input_group))
+        octans_mouse_history_restore(eng->mouse_history_path, &eng->merge, reading,
+                                     GetTickCount64(), (uint32_t)time(NULL));
+}
+
+static DWORD rapoo_listen_remaining(octans_engine_t *eng, uint64_t deadline) {
+    AcquireSRWLockShared(&eng->input_lock);
+    input_route_t *route = find_input_route(eng, eng->mouse_key, OCTANS_DEV_MOUSE);
+    DWORD remaining = 0;
+    if (route && !eng->mouse_asleep && !strcmp(route->group, eng->rapoo_wait_group))
+        remaining = octans_mouse_listen_remaining(GetTickCount64(), eng->mouse_time, deadline);
+    ReleaseSRWLockShared(&eng->input_lock);
+    return remaining;
+}
+
+uint32_t octans_engine_wait(octans_engine_t *eng, void *wake_event, uint32_t wait_ms) {
+    if (!eng || !wake_event || !wait_ms) return WAIT_TIMEOUT;
+    if (!eng->rapoo_wait_group[0]) return WaitForSingleObject(wake_event, wait_ms);
+    if (octans_hid_paused() || WaitForSingleObject(wake_event, 0) == WAIT_OBJECT_0)
+        return WAIT_OBJECT_0;
+    const uint64_t deadline = GetTickCount64() + wait_ms;
+    const char *group = eng->rapoo_wait_group;
+    size_t pos = 0;
+    for (; pos < eng->iface_count; ++pos) {
+        const octans_hid_info_t *info = &eng->ifaces[pos];
+        if (eng->mouse_protocols[pos] && eng->mouse_iface[pos] &&
+            octans_rapoo_air_max_model(info->vid, info->pid) && info->usage_page == 0xFF00u &&
+            info->usage == 2 && info->input_len == 19 && !strcmp(info->group_key, group)) break;
+    }
+    if (pos == eng->iface_count || !rapoo_listen_remaining(eng, deadline)) {
+        eng->rapoo_wait_group[0] = '\0';
+        return WaitForSingleObject(wake_event, wait_ms);
+    }
+
+    const octans_hid_info_t *info = &eng->ifaces[pos];
+    octans_proto_reading_t reading;
+    octans_proto_init_reading_from_entry(eng->mouse_protocols[pos], info, &reading);
+    octans_hid_dev_t dev = {0};
+    int interrupted = 0;
+    DWORD remaining;
+    while ((remaining = rapoo_listen_remaining(eng, deadline)) != 0) {
+        if (!allow_reading(eng, &reading)) {
+            eng->rapoo_wait_group[0] = '\0';
             break;
         }
+        int acquired = 0;
+        DWORD lock_rc = octans_hid_lock_wait(eng->poll_mutex, wake_event,
+                                             remaining > 250u ? 250u : remaining, &acquired);
+        if (!acquired) {
+            if (lock_rc == WAIT_TIMEOUT && eng->poll_mutex) continue;
+            interrupted = lock_rc == WAIT_OBJECT_0;
+            if (!interrupted) eng->rapoo_wait_group[0] = '\0';
+            break;
+        }
+        int count = 0;
+        if (octans_hid_paused() || WaitForSingleObject(wake_event, 0) == WAIT_OBJECT_0) {
+            interrupted = 1;
+        } else if ((remaining = rapoo_listen_remaining(eng, deadline)) != 0) {
+            uint8_t frame[19];
+            DWORD slice = remaining > 200u ? 200u : remaining;
+            if (!dev.can_read && (octans_hid_open(info->path, 0, 1, &dev) < 0 || !dev.can_read))
+                count = -1;
+            else
+                count = octans_hid_wait_input(&dev, frame, sizeof(frame), slice, wake_event, &interrupted);
+            if (!interrupted && count == 19) octans_parse_rapoo_v2_push(frame, sizeof(frame), &reading);
+        }
+        ReleaseMutex(eng->poll_mutex);
+        if (count < 0) {
+            eng->rapoo_wait_group[0] = '\0';
+            break;
+        }
+        if (interrupted || reading.valid) break;
     }
-    return octans_merge_retain_mouse(&eng->merge, reading, GetTickCount64(), max_age_ms);
+    octans_hid_close(&dev);
+    if (interrupted || octans_hid_paused()) return WAIT_OBJECT_0;
+    const char *active = active_mouse_group(eng);
+    if (!active || strcmp(active, group)) eng->rapoo_wait_group[0] = '\0';
+    if (reading.valid && eng->rapoo_wait_group[0] && allow_reading(eng, &reading)) {
+        memcpy(reading.poll_group, info->group_key, sizeof(reading.poll_group));
+        resolve_mouse_battery(eng, &reading);
+        octans_merge_apply_partial(&eng->merge, &reading, GetTickCount64());
+        update_input_routes(eng, &reading, 1);
+        notify_devices(eng);
+    }
+    return WAIT_TIMEOUT;
 }
 
 static int query_mouse(octans_engine_t *eng, size_t pos, int *group_hit, octans_proto_reading_t *reading) {
@@ -1269,11 +1363,7 @@ static int query_mouse(octans_engine_t *eng, size_t pos, int *group_hit, octans_
     if (poll_cancelled(eng)) return 0;
     const char *active = active_mouse_group(eng);
     int current = active && !strcmp(active, info->group_key);
-    int retained = 0;
-    if (!received) {
-        octans_proto_init_reading_from_entry(entry, info, reading);
-        if (current) retained = retain_active_mouse(eng, reading);
-    }
+    if (!received) octans_proto_init_reading_from_entry(entry, info, reading);
     reading->kind = OCTANS_DEV_MOUSE;
     memcpy(reading->input_group, info->group_key, sizeof(reading->input_group));
     memcpy(reading->poll_group, info->group_key, sizeof(reading->poll_group));
@@ -1283,7 +1373,7 @@ static int query_mouse(octans_engine_t *eng, size_t pos, int *group_hit, octans_
     } else if (paused >= 0) {
         eng->paused_groups[paused][0] = '\0';
     }
-    if (!received && !retained) {
+    if (!received) {
         if (group_hit) {
             octans_mouse_probe_mark_failed(eng->ifaces, eng->iface_count, pos, eng->mouse_failed);
             return 0;
@@ -1293,6 +1383,7 @@ static int query_mouse(octans_engine_t *eng, size_t pos, int *group_hit, octans_
         reading->link_online = 1;
     }
     if (eng->display_enabled ? !allow_reading(eng, reading) : !current) return 0;
+    resolve_mouse_battery(eng, reading);
     octans_merge_apply_partial(&eng->merge, reading, GetTickCount64());
     update_input_routes(eng, reading, 1);
     if (group_hit) octans_mouse_probe_mark_complete(eng->ifaces, eng->iface_count, pos,
@@ -2050,6 +2141,9 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual) {
     }
     if (octans_hid_paused()) goto interrupted;
     finish_mouse_probes(eng, readings, &rcount);
+    for (size_t pos = 0; pos < rcount; ++pos) {
+        if (pos < direct_start || pos >= direct_end) resolve_mouse_battery(eng, &readings[pos]);
+    }
 #ifdef OCTANS_DIAG_OBSERVER
     if (poll_session) observe_readings(readings, rcount);
 #endif

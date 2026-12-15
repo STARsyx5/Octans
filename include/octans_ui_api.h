@@ -73,7 +73,7 @@ typedef struct octans_device_view {
     int8_t battery_right;              /**< Right earbud percent, -1 when not reported. */
     int8_t battery_case;               /**< Charging case percent, -1 when not reported. */
     uint8_t battery_parts;             /**< 1 when the component levels above are populated. */
-    uint8_t reserved_pad[3];           /**< Keeps the struct word-aligned for future additions. */
+    uint32_t cached_at_s;
 } octans_device_view_t;
 
 #define OCTANS_DIAG_AGENT_PROBE 2

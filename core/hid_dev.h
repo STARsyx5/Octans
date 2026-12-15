@@ -14,6 +14,8 @@ void octans_hid_set_stop_event(void *event);
 int octans_hid_paused(void);
 /* Wait for a handle, or just delay if NULL. Suspend interrupts both. */
 uint32_t octans_hid_wait(void *handle, uint32_t timeout_ms);
+/* 等待互斥锁时同时响应唤醒和暂停；只有 acquired 非零时调用者持有锁。 */
+int octans_hid_lock_wait(void *mutex, void *wake_event, uint32_t timeout_ms, int *acquired);
 
 /**
  * Dual-handle Windows HID session.
@@ -82,6 +84,8 @@ int octans_hid_write_output_intr_timed(octans_hid_dev_t *dev, const uint8_t *buf
 
 /** Read one Input report with OVERLAPPED timeout. Returns >0 bytes, 0 timeout, -1 error. */
 int octans_hid_read_input(octans_hid_dev_t *dev, uint8_t *buf, size_t cap, uint32_t timeout_ms);
+int octans_hid_wait_input(octans_hid_dev_t *dev, uint8_t *buf, size_t cap, uint32_t timeout_ms,
+                          void *wake_event, int *interrupted);
 
 /** Drain up to max_packets (clamped <= 64) queued Input reports with 8 ms timeout each. */
 void octans_hid_drain(octans_hid_dev_t *dev, int max_packets);

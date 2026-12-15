@@ -7,7 +7,14 @@
 #include <string.h>
 
 #include "../core/hid_enum.h"
+#include "octans_input.h"
 #include "frame.h"
+
+static inline uint32_t octans_mouse_listen_remaining(uint64_t now, uint64_t last_input, uint64_t deadline) {
+    if (now >= deadline || now < last_input || now - last_input >= OCTANS_MOUSE_IDLE_MS) return 0;
+    uint64_t active_ms = OCTANS_MOUSE_IDLE_MS - (now - last_input);
+    return (uint32_t)(deadline - now < active_ms ? deadline - now : active_ms);
+}
 
 static inline int octans_mouse_has_result(const octans_proto_reading_t *readings, size_t count,
                                           const char *group) {
