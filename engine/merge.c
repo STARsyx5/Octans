@@ -899,6 +899,9 @@ int octans_merge_retain_mouse(const octans_merge_state_t *m, octans_proto_readin
             view->power_state == OCTANS_PWR_SLEEPING || view->power_state == OCTANS_PWR_OFFLINE ||
             strcmp(slot->input_group, reading->input_group) || view->vid != reading->vid ||
             view->pid != reading->pid || !view->updated_ms || now_ms - view->updated_ms > max_age_ms) continue;
+        if (octans_rapoo_air_max_model(reading->vid, reading->pid) &&
+            (!strncmp(reading->stable_id, "rapoo:", 6) || !strncmp(slot->last_stable_id, "rapoo:", 6)) &&
+            strcmp(reading->stable_id, slot->last_stable_id)) continue;
         reading->valid = 1;
         reading->link_online = 1;
         reading->battery_percent = view->battery_percent;

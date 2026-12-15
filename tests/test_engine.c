@@ -9120,7 +9120,22 @@ static void test_mouse_history(void) {
     octans_merge_apply(&merge, &cached, 1, 363000);
     ASSERT_TRUE(merge.slots[0].view.updated_ms == 2000 && merge.slots[0].last_valid_ms == 2000);
     ASSERT_TRUE(merge.slots[0].view.cached_at_s == 100001);
-    octans_merge_apply(&merge, NULL, 0, 364000);
+    octans_proto_reading_t recent = live;
+    recent.battery_percent = 79;
+    ASSERT_TRUE(octans_mouse_history_save(path, &recent, 100754));
+    octans_proto_reading_t recovered = empty;
+    ASSERT_TRUE(octans_mouse_history_restore(path, &merge, &recovered, 902000, 100901));
+    ASSERT_EQ_INT(79, recovered.battery_percent);
+    ASSERT_EQ_INT(100754, recovered.cached_at_s);
+    ASSERT_EQ_INT(755000, recovered.cached_tick_ms);
+    ASSERT_TRUE(recovered.cached_reading && recovered.power_state == OCTANS_PWR_UNKNOWN);
+    ASSERT_TRUE(octans_mouse_history_save(path, &live, 100001));
+    octans_merge_apply_partial(&merge, &recovered, 902000);
+    recovered = empty;
+    ASSERT_TRUE(octans_mouse_history_restore(path, &merge, &recovered, 903000, 100902));
+    ASSERT_EQ_INT(79, recovered.battery_percent);
+    ASSERT_EQ_INT(100754, recovered.cached_at_s);
+    octans_merge_apply(&merge, NULL, 0, 1056000);
     ASSERT_TRUE(!merge.slots[0].in_use);
 
     octans_merge_init(&merge);
@@ -9191,6 +9206,10 @@ static void test_mouse_history(void) {
     wcscpy(info.serial, L"0001-TEST02");
     octans_proto_init_reading_from_entry(octans_proto_preferred_mouse(&info), &info, &radio);
     ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &radio, 11000, 101005));
+    octans_proto_reading_t replaced = radio;
+    replaced.pid = wired.pid;
+    strcpy(replaced.input_group, wired.input_group);
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &replaced, 11000, 101005));
     radio.valid = 1;
     radio.battery_percent = 49;
     octans_merge_apply_partial(&merge, &radio, 11000);

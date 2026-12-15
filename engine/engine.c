@@ -1274,13 +1274,34 @@ static DWORD rapoo_listen_remaining(octans_engine_t *eng, uint64_t deadline) {
     return remaining;
 }
 
+static int need_rapoo_sample(octans_engine_t *eng, const char *group) {
+    if (!strcmp(eng->rapoo_wait_group, group)) return 1;
+    AcquireSRWLockShared(&eng->input_lock);
+    int pending = eng->mouse_pending;
+    ReleaseSRWLockShared(&eng->input_lock);
+    if (pending) return 1;
+    for (size_t index = 0; index < OCTANS_MAX_DEVICES; ++index) {
+        const octans_device_slot_t *slot = &eng->merge.slots[index];
+        if (!slot->in_use || strcmp(slot->input_group, group)) continue;
+        const octans_device_view_t *view = &slot->view;
+        if (view->kind != OCTANS_DEV_MOUSE) continue;
+        if (view->power_state == OCTANS_PWR_OFFLINE || view->power_state == OCTANS_PWR_SLEEPING) return 0;
+        return view->cached_at_s || view->battery_percent < 0 || !view->updated_ms ||
+               GetTickCount64() - view->updated_ms >= interval_for(eng, view->id);
+    }
+    return 1;
+}
+
 uint32_t octans_engine_wait(octans_engine_t *eng, void *wake_event, uint32_t wait_ms) {
     if (!eng || !wake_event || !wait_ms) return WAIT_TIMEOUT;
-    if (!eng->rapoo_wait_group[0]) return WaitForSingleObject(wake_event, wait_ms);
     if (octans_hid_paused() || WaitForSingleObject(wake_event, 0) == WAIT_OBJECT_0)
         return WAIT_OBJECT_0;
     const uint64_t deadline = GetTickCount64() + wait_ms;
-    const char *group = eng->rapoo_wait_group;
+    const char *group = eng->input_enabled ? active_mouse_group(eng) : NULL;
+    if (!group || !need_rapoo_sample(eng, group)) {
+        eng->rapoo_wait_group[0] = '\0';
+        return WaitForSingleObject(wake_event, wait_ms);
+    }
     size_t pos = 0;
     for (; pos < eng->iface_count; ++pos) {
         const octans_hid_info_t *info = &eng->ifaces[pos];
@@ -1288,7 +1309,7 @@ uint32_t octans_engine_wait(octans_engine_t *eng, void *wake_event, uint32_t wai
             octans_rapoo_air_max_model(info->vid, info->pid) && info->usage_page == 0xFF00u &&
             info->usage == 2 && info->input_len == 19 && !strcmp(info->group_key, group)) break;
     }
-    if (pos == eng->iface_count || !rapoo_listen_remaining(eng, deadline)) {
+    if (pos == eng->iface_count) {
         eng->rapoo_wait_group[0] = '\0';
         return WaitForSingleObject(wake_event, wait_ms);
     }
@@ -1296,6 +1317,11 @@ uint32_t octans_engine_wait(octans_engine_t *eng, void *wake_event, uint32_t wai
     const octans_hid_info_t *info = &eng->ifaces[pos];
     octans_proto_reading_t reading;
     octans_proto_init_reading_from_entry(eng->mouse_protocols[pos], info, &reading);
+    if (!allow_reading(eng, &reading)) {
+        eng->rapoo_wait_group[0] = '\0';
+        return WaitForSingleObject(wake_event, wait_ms);
+    }
+    memcpy(eng->rapoo_wait_group, info->group_key, sizeof(eng->rapoo_wait_group));
     octans_hid_dev_t dev = {0};
     int interrupted = 0;
     DWORD remaining;
@@ -1336,6 +1362,11 @@ uint32_t octans_engine_wait(octans_engine_t *eng, void *wake_event, uint32_t wai
     if (interrupted || octans_hid_paused()) return WAIT_OBJECT_0;
     const char *active = active_mouse_group(eng);
     if (!active || strcmp(active, group)) eng->rapoo_wait_group[0] = '\0';
+    if (!eng->rapoo_wait_group[0] && active && !strcmp(active, group)) {
+        uint64_t now = GetTickCount64();
+        if (now < deadline)
+            return WaitForSingleObject(wake_event, (DWORD)(deadline - now > 5000u ? 5000u : deadline - now));
+    }
     if (reading.valid && eng->rapoo_wait_group[0] && allow_reading(eng, &reading)) {
         memcpy(reading.poll_group, info->group_key, sizeof(reading.poll_group));
         resolve_mouse_battery(eng, &reading);

@@ -27,30 +27,37 @@ int octans_mouse_history_save(const wchar_t *path, const octans_proto_reading_t 
     return WritePrivateProfileStringW(L"Mouse", key, value, path) != 0;
 }
 
+static int restore_newer_sample(const wchar_t *path, const wchar_t *key,
+                                octans_proto_reading_t *reading, uint64_t now_ms, uint32_t now_s) {
+    if (!path || !*path) return 0;
+    wchar_t value[32], extra;
+    DWORD length = GetPrivateProfileStringW(L"Mouse", key, L"", value, 32, path);
+    unsigned stamp, percent, estimated;
+    if (!length || length >= 31 || swscanf(value, L"%10u %3u %1u%lc", &stamp, &percent,
+                                           &estimated, &extra) != 3 ||
+        stamp <= reading->cached_at_s || stamp > now_s || percent > 100 || estimated > 1) return 0;
+    uint64_t age_ms = (uint64_t)(now_s - stamp) * 1000u;
+    reading->cached_tick_ms = age_ms < now_ms ? now_ms - age_ms : 0;
+    reading->cached_at_s = stamp;
+    reading->battery_percent = (int8_t)percent;
+    reading->voltage_mv = 0;
+    reading->is_estimated = (uint8_t)estimated;
+    reading->valid = 1;
+    reading->link_online = 1;
+    reading->cached_reading = 1;
+    return 1;
+}
+
 int octans_mouse_history_restore(const wchar_t *path, const octans_merge_state_t *merge,
                                  octans_proto_reading_t *reading, uint64_t now_ms, uint32_t now_s) {
-    wchar_t key[32], value[32];
+    wchar_t key[32];
     if (!now_s || reading->battery_percent >= 0 || !history_key(reading, key)) return 0;
-    if (octans_merge_retain_mouse(merge, reading, now_ms, UINT64_MAX)) {
+    int retained = octans_merge_retain_mouse(merge, reading, now_ms, UINT64_MAX);
+    if (retained && !reading->cached_at_s) {
         uint64_t age = (now_ms - reading->cached_tick_ms) / 1000u;
-        if (!reading->cached_at_s && age < now_s) reading->cached_at_s = now_s - (uint32_t)age;
-    } else {
-        if (!path || !*path) return 0;
-        DWORD length = GetPrivateProfileStringW(L"Mouse", key, L"", value, 32, path);
-        unsigned stamp, percent, estimated;
-        wchar_t extra;
-        if (!length || length >= 31 || swscanf(value, L"%10u %3u %1u%lc", &stamp, &percent,
-                                               &estimated, &extra) != 3 ||
-            !stamp || stamp > now_s || percent > 100 || estimated > 1) return 0;
-        uint64_t age_ms = (uint64_t)(now_s - stamp) * 1000u;
-        reading->cached_tick_ms = age_ms < now_ms ? now_ms - age_ms : 0;
-        reading->cached_at_s = stamp;
-        reading->battery_percent = (int8_t)percent;
-        reading->is_estimated = (uint8_t)estimated;
-        reading->valid = 1;
-        reading->link_online = 1;
-        reading->cached_reading = 1;
+        if (age < now_s) reading->cached_at_s = now_s - (uint32_t)age;
     }
+    if (!restore_newer_sample(path, key, reading, now_ms, now_s) && !retained) return 0;
     reading->power_state = OCTANS_PWR_UNKNOWN;
     return 1;
 }
