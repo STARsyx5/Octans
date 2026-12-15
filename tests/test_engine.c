@@ -8933,6 +8933,13 @@ static void test_atk_scyrox_receivers(void) {
     info.input_len = info.output_len = 17;
     info.feature_len = 0;
     ASSERT_EQ_INT(VAR_ATK_COMPX_8K, first_matching_variant_two_pass(&info));
+    const uint8_t sleeping_atk[17] = {8, 3, 0, 0, 0, 1, 0, 0x35, 0x40, 0xCC, 0, 0, 0, 0, 0, 0, 8};
+    int online = 1;
+    octans_reading_init(&reading);
+    ASSERT_TRUE(octans_proto_parse_compx_link(sleeping_atk, sizeof(sleeping_atk), &online));
+    ASSERT_EQ_INT(0, online);
+    ASSERT_TRUE(!octans_proto_parse_compx(sleeping_atk, sizeof(sleeping_atk), &reading));
+    ASSERT_TRUE(!reading.valid && reading.battery_percent < 0);
     octans_merge_state_t merge;
     octans_merge_init(&merge);
     for (size_t index = 0; index < g_protocols_count; ++index) {
@@ -9035,6 +9042,10 @@ static void test_vgn_rapoo_active_interfaces(void) {
     info.usage = 2;
     const proto_entry_t *falcon = octans_proto_preferred_mouse(&info);
     ASSERT_TRUE(falcon && falcon->variant == VAR_INDEP_VGN_LDMS);
+    const uint8_t falcon_status[64] = {0xA1, 0x50};
+    octans_reading_init(&reading);
+    ASSERT_TRUE(!octans_proto_parse_vgn_ldms(falcon_status, sizeof(falcon_status), &reading));
+    ASSERT_TRUE(!reading.valid && reading.battery_percent < 0);
     uint8_t ldms[64] = {0xA1, 2, 0x25, 0x5C};
     ASSERT_TRUE(octans_proto_parse_vgn_ldms(ldms, 64, &reading));
     ASSERT_EQ_INT(92, reading.battery_percent);
@@ -9066,6 +9077,55 @@ static void test_vgn_rapoo_active_interfaces(void) {
     report[7] = 2;
     ASSERT_TRUE(octans_proto_parse_rapoo(report, 19, VAR_RAPOO_MOUSE_R7, &reading));
     ASSERT_EQ_INT(OCTANS_PWR_CHARGING, reading.power_state);
+}
+
+static void test_rapoo_air_max_receivers(void) {
+    const struct {
+        uint16_t wireless, wired;
+        const wchar_t *name;
+        const char *id;
+        uint8_t report[19];
+    } models[] = {
+        {0x1B0F, 0x4B0F, L"Rapoo VT7S Air MAX V2", "dev:24ae:rapoovt7sairmaxv2",
+         {7, 0x40, 1, 0x40, 6, 0x40, 6, 1, 100, 0, 3, 0x84, 0, 0x0F, 0x4B, 0x10, 2, 4, 0xAE}},
+        {0x1B13, 0x4B13, L"Rapoo VT2S Air MAX V2", "dev:24ae:rapoovt2sairmaxv2",
+         {7, 0x40, 1, 0x40, 6, 0x40, 6, 1, 100, 0, 3, 0x84, 0, 0x13, 0x4B, 0x10, 2, 4, 0xAC}}
+    };
+    for (size_t index = 0; index < sizeof(models) / sizeof(models[0]); ++index) {
+        for (int wired = 0; wired <= 1; ++wired) {
+            octans_hid_info_t info = {
+                .vid = 0x24AE, .pid = wired ? models[index].wired : models[index].wireless,
+                .interface_num = 1, .usage_page = 0xFF00, .usage = 2, .input_len = 19,
+                .output_len = 19, .product = L"Rapoo Gaming Device"
+            };
+            const proto_entry_t *entry = octans_proto_preferred_mouse(&info);
+            ASSERT_TRUE(entry && entry->variant == VAR_RAPOO_MOUSE_R7 && entry->tx == TX_LISTEN);
+            if (!entry) continue;
+            ASSERT_TRUE(entry->flags & PROTO_F_PASSIVE_ONLY);
+            ASSERT_TRUE(octans_proto_skip_generic_iface(&info));
+            octans_proto_reading_t reading;
+            octans_proto_init_reading_from_entry(entry, &info, &reading);
+            ASSERT_EQ_INT(wired ? OCTANS_CONN_WIRED : OCTANS_CONN_DONGLE_24G, reading.conn);
+            ASSERT_TRUE(!wcscmp(reading.name, models[index].name));
+            char id[64];
+            octans_merge_key(&reading, id, sizeof(id));
+            ASSERT_TRUE(!strcmp(id, models[index].id));
+            if (!wired) {
+                ASSERT_TRUE(octans_proto_parse_rapoo(models[index].report, sizeof(models[index].report),
+                                                    entry->variant, &reading));
+                ASSERT_EQ_INT(100, reading.battery_percent);
+                ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, reading.power_state);
+                ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, reading.conn);
+            }
+            info.usage = 14;
+            ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+            info.usage = 1;
+            ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+            info.usage = 2;
+            info.input_len = 8;
+            ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+        }
+    }
 }
 
 static void test_k5_active_interface(void) {
@@ -13467,6 +13527,7 @@ int main(void) {
     test_atk_scyrox_receivers();
     test_k5_active_interface();
     test_vgn_rapoo_active_interfaces();
+    test_rapoo_air_max_receivers();
     test_input_follow_and_idle();
     test_tray_last_mouse();
     test_razer_barracuda_x_race();

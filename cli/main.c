@@ -21,6 +21,7 @@
 #include <string.h>
 
 static volatile LONG g_stop_watch = 0;
+static octans_hid_info_t g_cli_ifaces[OCTANS_MAX_HID_IFACES];
 
 static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
@@ -181,7 +182,7 @@ static int run_list(octans_engine_t *eng, int json_mode, int wait_ms) {
 }
 
 static int run_discover(int debug_mode) {
-    octans_hid_info_t ifaces[OCTANS_MAX_HID_IFACES];
+    octans_hid_info_t *ifaces = g_cli_ifaces;
     size_t n = octans_hid_enumerate(ifaces, OCTANS_MAX_HID_IFACES);
     uint8_t excluded[OCTANS_MAX_HID_IFACES];
     octans_proto_classify_fa09(ifaces, n, excluded);
@@ -248,7 +249,7 @@ static int run_test_rule(const char *path_u8) {
         return 1;
     }
 
-    octans_hid_info_t ifaces[OCTANS_MAX_HID_IFACES];
+    octans_hid_info_t *ifaces = g_cli_ifaces;
     size_t n = octans_hid_enumerate(ifaces, OCTANS_MAX_HID_IFACES);
     uint8_t policy[OCTANS_MAX_HID_IFACES];
     octans_proto_classify_fa09(ifaces, n, policy);
@@ -389,12 +390,11 @@ static void print_sample(const uint8_t *buf, int n) {
 
 /* #181/#185: limit raw capture to the reported vendor collections, never standard input. */
 static int listen_receiver(int shine) {
-    octans_hid_info_t h[OCTANS_MAX_HID_IFACES];
     octans_hid_dev_t dev[3] = {0};
     uint8_t rid[3] = {0};
-    size_t count = octans_hid_enumerate(h, OCTANS_MAX_HID_IFACES), opened = 0;
+    size_t count = octans_hid_enumerate(g_cli_ifaces, OCTANS_MAX_HID_IFACES), opened = 0;
     for (size_t i = 0; i < count && opened < 3; ++i) {
-        const octans_hid_info_t *a = h + i;
+        const octans_hid_info_t *a = &g_cli_ifaces[i];
         if (a->is_system_exclusive || a->is_bluetooth) continue;
         if (shine) {
             if (a->vid != 0xBE57 || a->pid != 0x1213 || a->interface_num != 3 ||
