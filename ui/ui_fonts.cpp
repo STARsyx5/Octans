@@ -195,6 +195,25 @@ void FontsShutdown() {
     g_fonts.initialized = false;
 }
 
+bool IsSystemFont(const wchar_t *family) {
+    if (!family || !*family || *family == L'@') return false;
+    ComPtr<IDWriteFactory> factory;
+    ComPtr<IDWriteFontCollection> fonts;
+    UINT32 index = 0;
+    BOOL exists = FALSE;
+    return SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown **>(factory.Put()))) &&
+        SUCCEEDED(factory->GetSystemFontCollection(fonts.Put())) &&
+        SUCCEEDED(fonts->FindFamilyName(family, &index, &exists)) && exists;
+}
+
+const wchar_t *DigitFamily(const FontPrefs &prefs) {
+    if (!prefs.mono_digits) return prefs.family;
+    static const wchar_t *mono = IsSystemFont(L"Consolas") ? L"Consolas" :
+        IsSystemFont(L"Lucida Console") ? L"Lucida Console" : L"Courier New";
+    return mono;
+}
+
 bool CreateOctansTextFormat(
     IDWriteFactory *dwrite,
     DWRITE_FONT_WEIGHT weight,
@@ -202,14 +221,17 @@ bool CreateOctansTextFormat(
     DWRITE_TEXT_ALIGNMENT text_align,
     DWRITE_FONT_STRETCH stretch,
     bool add_ellipsis,
-    ComPtr<IDWriteTextFormat> &out
+    ComPtr<IDWriteTextFormat> &out,
+    const wchar_t *family
 ) {
     if (!dwrite) return false;
     if (!g_fonts.initialized) FontsInit();
     EnsureDirectWriteResources();
 
-    const wchar_t *primary = g_fonts.anthropic_path[0] ? L"Anthropic Serif Web Text" : L"Noto Serif SC";
-    IDWriteFontCollection *col = g_fonts.custom_collection.Get();
+    if (!family) family = GetState().fonts.family;
+    const wchar_t *primary = *family ? family :
+        (g_fonts.anthropic_path[0] ? L"Anthropic Serif Web Text" : L"Noto Serif SC");
+    IDWriteFontCollection *col = *family ? nullptr : g_fonts.custom_collection.Get();
 
     HRESULT hr = dwrite->CreateTextFormat(
         primary,
@@ -239,7 +261,7 @@ bool CreateOctansTextFormat(
     out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-    if (g_fonts.font_fallback) {
+    if (!*family && g_fonts.font_fallback) {
         ComPtr<IDWriteTextFormat1> fmt1;
         if (SUCCEEDED(out->QueryInterface(__uuidof(IDWriteTextFormat1), fmt1.PutVoid()))) {
             fmt1->SetFontFallback(g_fonts.font_fallback.Get());
@@ -263,34 +285,8 @@ bool CreateOctansDigitFormat(
     float font_size,
     ComPtr<IDWriteTextFormat> &out
 ) {
-    if (!dwrite) return false;
-    if (!g_fonts.initialized) FontsInit();
-    EnsureDirectWriteResources();
-
-    const wchar_t *primary = g_fonts.anthropic_path[0] ? L"Anthropic Serif Web Text" : L"Noto Serif SC";
-    HRESULT hr = dwrite->CreateTextFormat(
-        primary,
-        g_fonts.custom_collection.Get(),
-        weight,
-        DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL,
-        font_size,
-        L"en-US",
-        out.Put()
-    );
-    if (FAILED(hr) || !out) return false;
-
-    out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-    if (g_fonts.font_fallback) {
-        ComPtr<IDWriteTextFormat1> fmt1;
-        if (SUCCEEDED(out->QueryInterface(__uuidof(IDWriteTextFormat1), fmt1.PutVoid()))) {
-            fmt1->SetFontFallback(g_fonts.font_fallback.Get());
-        }
-    }
-    return true;
+    return CreateOctansTextFormat(dwrite, weight, font_size, DWRITE_TEXT_ALIGNMENT_CENTER,
+                                  DWRITE_FONT_STRETCH_NORMAL, false, out, DigitFamily(GetState().fonts));
 }
 
 bool CreatePulsarDigitFormat(
@@ -299,46 +295,73 @@ bool CreatePulsarDigitFormat(
     float font_size,
     ComPtr<IDWriteTextFormat> &out
 ) {
-    if (!dwrite) return false;
-    if (!g_fonts.initialized) FontsInit();
-    EnsureDirectWriteResources();
-
-    const wchar_t *primary = g_fonts.anthropic_path[0] ? L"Anthropic Serif Web Text" : L"Noto Serif SC";
-    HRESULT hr = dwrite->CreateTextFormat(
-        primary,
-        g_fonts.custom_collection.Get(),
-        weight,
-        DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL,
-        font_size,
-        L"en-US",
-        out.Put()
-    );
-    if (FAILED(hr) || !out) {
-        hr = dwrite->CreateTextFormat(
-            L"Segoe UI",
-            nullptr,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            font_size,
-            L"en-US",
-            out.Put()
-        );
-        if (FAILED(hr) || !out) return false;
-    }
-
+    if (!CreateOctansDigitFormat(dwrite, weight, font_size, out)) return false;
     out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-    if (g_fonts.font_fallback) {
-        ComPtr<IDWriteTextFormat1> fmt1;
-        if (SUCCEEDED(out->QueryInterface(__uuidof(IDWriteTextFormat1), fmt1.PutVoid()))) {
-            fmt1->SetFontFallback(g_fonts.font_fallback.Get());
-        }
-    }
     return true;
+}
+
+void ApplyDigitFont(IDWriteTextLayout *layout, const wchar_t *text) {
+    const auto &prefs = GetState().fonts;
+    if (!prefs.mono_digits) return;
+    for (UINT32 pos = 0; text[pos];) {
+        if (text[pos] < L'0' || text[pos] > L'9') {
+            ++pos;
+            continue;
+        }
+        const UINT32 start = pos;
+        while (text[pos] >= L'0' && text[pos] <= L'9') ++pos;
+        const DWRITE_TEXT_RANGE range = {start, pos - start};
+        layout->SetFontCollection(nullptr, range);
+        layout->SetFontFamilyName(DigitFamily(prefs), range);
+    }
+}
+
+void DrawNumericLabel(IDWriteFactory *factory, ID2D1RenderTarget *target, const wchar_t *text,
+                      IDWriteTextFormat *format, const D2D1_RECT_F &bounds, ID2D1Brush *brush) {
+    const UINT32 length = static_cast<UINT32>(wcslen(text));
+    ComPtr<IDWriteTextLayout> layout;
+    if (GetState().fonts.mono_digits && wcspbrk(text, L"0123456789") &&
+        SUCCEEDED(factory->CreateTextLayout(text, length, format, bounds.right - bounds.left,
+                                          bounds.bottom - bounds.top, layout.Put()))) {
+        ApplyDigitFont(layout.Get(), text);
+        target->DrawTextLayout(MakePt(bounds.left, bounds.top), layout.Get(), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    } else {
+        target->DrawText(text, length, format, bounds, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+}
+
+void DrawBatteryText(
+    IDWriteFactory *factory,
+    ID2D1RenderTarget *ctx,
+    const wchar_t *text,
+    IDWriteTextFormat *fmt,
+    const D2D1_RECT_F &rect,
+    ID2D1Brush *brush,
+    IDWriteTypography *typography
+) {
+    if (!ctx || !text || !fmt || !brush || !factory) return;
+    UINT32 len = static_cast<UINT32>(wcslen(text));
+    float w = rect.right - rect.left;
+    float h = rect.bottom - rect.top;
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(factory->CreateTextLayout(text, len, fmt, w, h, layout.Put()))) {
+        ctx->DrawText(text, len, fmt, rect, brush);
+        return;
+    }
+
+    if (typography) {
+        DWRITE_TEXT_RANGE range = { 0, len };
+        layout->SetTypography(typography, range);
+    }
+    DWRITE_TEXT_METRICS metrics = {};
+    if (SUCCEEDED(layout->GetMetrics(&metrics)) && (metrics.width > w || metrics.height > h)) {
+        const float scale = fminf(w / metrics.width, h / metrics.height);
+        layout->SetFontSize(fmt->GetFontSize() * scale, {0, len});
+    }
+    ctx->DrawTextLayout(MakePt(rect.left, rect.top), layout.Get(), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 void ApplyCrispTextRenderingParams(IDWriteFactory *dwrite, ID2D1RenderTarget *rt) {
@@ -362,11 +385,13 @@ void ApplyCrispTextRenderingParams(IDWriteFactory *dwrite, ID2D1RenderTarget *rt
 }
 
 const wchar_t *GetEditControlFontFamily() {
+    if (GetState().fonts.family[0]) return GetState().fonts.family;
     if (!g_fonts.initialized) FontsInit();
     return g_fonts.noto_path[0] ? L"Noto Serif SC" : L"Anthropic Serif Web Text";
 }
 
 const wchar_t *GetEditControlFontFamilyForText(const wchar_t *text) {
+    if (GetState().fonts.family[0]) return GetState().fonts.family;
     if (!g_fonts.initialized) FontsInit();
     bool has_non_latin = false;
     if (text) {

@@ -8,6 +8,14 @@ namespace octans_ui {
 /* Load private Anthropic Serif Web + Noto Serif SC fonts into DirectWrite & GDI. */
 bool FontsInit();
 void FontsShutdown();
+bool IsSystemFont(const wchar_t *family);
+const wchar_t *DigitFamily(const FontPrefs &prefs);
+void ApplyDigitFont(IDWriteTextLayout *layout, const wchar_t *text);
+void DrawNumericLabel(IDWriteFactory *factory, ID2D1RenderTarget *target, const wchar_t *text,
+                      IDWriteTextFormat *format, const D2D1_RECT_F &bounds, ID2D1Brush *brush);
+void DrawBatteryText(IDWriteFactory *factory, ID2D1RenderTarget *ctx, const wchar_t *text,
+                     IDWriteTextFormat *fmt, const D2D1_RECT_F &rect, ID2D1Brush *brush,
+                     IDWriteTypography *typography = nullptr);
 
 /* Create an IDWriteTextFormat using Anthropic Serif Web for Latin/Digits and
  * Noto Serif SC (思源宋体) for CJK via DirectWrite IDWriteFontFallback. */
@@ -18,10 +26,10 @@ bool CreateOctansTextFormat(
     DWRITE_TEXT_ALIGNMENT text_align,
     DWRITE_FONT_STRETCH stretch,
     bool add_ellipsis,
-    ComPtr<IDWriteTextFormat> &out
+    ComPtr<IDWriteTextFormat> &out,
+    const wchar_t *family = nullptr
 );
 
-/* Create a crisp DirectWrite format specifically tuned for bold Anthropic Serif digits. */
 bool CreateOctansDigitFormat(
     IDWriteFactory *dwrite,
     DWRITE_FONT_WEIGHT weight,
@@ -29,7 +37,6 @@ bool CreateOctansDigitFormat(
     ComPtr<IDWriteTextFormat> &out
 );
 
-/* Create a clean geometric sans-serif tabular digit format (Segoe UI Variable / Segoe UI) for Pulsar. */
 bool CreatePulsarDigitFormat(
     IDWriteFactory *dwrite,
     DWRITE_FONT_WEIGHT weight,

@@ -431,6 +431,8 @@ static int slot_blocked_by_sibling(const octans_device_slot_t *s,
     if (strcmp(r->stable_id, s->last_stable_id) == 0) return 0;
     if (!strncmp(r->stable_id, "rapoo:", 6) && !strncmp(s->last_stable_id, "rapoo:", 6)) return 1;
     if (r->conn == OCTANS_CONN_UNKNOWN || s->view.conn != r->conn) return 0;
+    if (r->asleep && r->conn == OCTANS_CONN_DONGLE_24G &&
+        octans_scyrox_mouse_pid(r->vid, r->pid)) return 1;
     return s->poll_deferred || updated_this_tick_i ||
            has_same_bus_sibling_in_batch(readings, count, s->last_stable_id, r->vid, r->conn);
 }
@@ -639,14 +641,8 @@ static void apply_readings(octans_merge_state_t *m,
 
     const octans_proto_reading_t *vgn_battery = NULL;
     int vgn_radio_online = 0;
-    unsigned vxe_radios = 0, vxe_wired = 0;
     for (size_t i = 0; i < count; ++i) {
         const octans_proto_reading_t *r = &readings[i];
-        if (r->valid && !r->asleep && !r->offline) {
-            int role = octans_vxe_compx_role(r->vid, r->pid);
-            if (role > 0) vxe_radios |= 1u << role;
-            if (role < 0) vxe_wired |= 1u << -role;
-        }
         octans_conn_kind_t conn = vgn_f1_v2_se_conn(r);
         if (conn == OCTANS_CONN_UNKNOWN || r->asleep || r->offline || (!r->valid && !r->link_online)) continue;
         if (conn == OCTANS_CONN_DONGLE_24G) vgn_radio_online = 1;
@@ -701,6 +697,9 @@ static void apply_readings(octans_merge_state_t *m,
 
         octans_device_slot_t *s = &m->slots[idx];
         if (complete_scan && s->poll_deferred) continue;
+        if (!complete_scan && r->asleep && r->conn == OCTANS_CONN_DONGLE_24G &&
+            s->view.conn == OCTANS_CONN_WIRED && s->view.vid == r->vid &&
+            s->view.pid && s->view.pid == octans_scyrox_mouse_pid(r->vid, r->pid)) continue;
         if (r->poll_group[0]) {
             const unsigned bus = r->conn == OCTANS_CONN_WIRED;
             memcpy(s->poll_group[bus], r->poll_group, sizeof(s->poll_group[bus]));
@@ -765,6 +764,7 @@ static void apply_readings(octans_merge_state_t *m,
                 s->view.battery_parts = battery->battery_parts;
             }
             s->view.cached_at_s = battery ? battery->cached_at_s : 0;
+            s->view.cached_reading = battery ? battery->cached_reading : r->cached_reading;
             if (mouse && battery && battery->cached_at_s) {
                 s->view.updated_ms = battery->cached_tick_ms;
                 s->last_valid_ms = battery->cached_tick_ms;
@@ -858,7 +858,7 @@ static void apply_readings(octans_merge_state_t *m,
     for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
         if (m->slots[i].in_use && updated_this_tick[i] &&
             m->slots[i].view.conn == OCTANS_CONN_WIRED &&
-            !octans_rapoo_air_max_model(m->slots[i].view.vid, m->slots[i].view.pid) &&
+            !octans_scyrox_mouse_pid(m->slots[i].view.vid, m->slots[i].view.pid) &&
             live_wireless_conn[i] != OCTANS_CONN_UNKNOWN) {
             octans_device_slot_t *s = &m->slots[i];
             s->view.conn = live_wireless_conn[i];
@@ -899,6 +899,17 @@ static void apply_readings(octans_merge_state_t *m,
             }
         }
     }
+}
+
+octans_device_kind_t octans_merge_cached_kind(const octans_merge_state_t *m,
+                                               const char *stable_id, const char *input_group) {
+    if (!m || !stable_id || !*stable_id || !input_group) return OCTANS_DEV_UNKNOWN;
+    for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
+        const octans_device_slot_t *slot = &m->slots[i];
+        if (slot->in_use && !strcmp(slot->last_stable_id, stable_id) &&
+            !strcmp(slot->input_group, input_group)) return slot->view.kind;
+    }
+    return OCTANS_DEV_UNKNOWN;
 }
 
 int octans_merge_retain_mouse(const octans_merge_state_t *m, octans_proto_reading_t *reading,

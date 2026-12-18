@@ -5,6 +5,7 @@
 #include "ui_brand.h"
 #include "ui_fonts.h"
 #include "ui_tray.h"
+#include "../engine/frame.h"
 #include "ui_taskbar.h"
 #include <mmsystem.h>
 #include <stdio.h>
@@ -301,7 +302,7 @@ static bool EnsureDirectWriteResources() {
 
     make_fmt(g_panel.fmt_title,    DWRITE_FONT_WEIGHT_REGULAR,   13.5f, DWRITE_TEXT_ALIGNMENT_LEADING,  true);
     make_fmt(g_panel.fmt_subtitle, DWRITE_FONT_WEIGHT_REGULAR,   11.5f, DWRITE_TEXT_ALIGNMENT_LEADING,  true);
-    make_fmt(g_panel.fmt_percent,  DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.5f, DWRITE_TEXT_ALIGNMENT_CENTER,   false);
+    CreateOctansDigitFormat(g_panel.dwrite_factory.Get(), DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.5f, g_panel.fmt_percent);
     make_fmt(g_panel.fmt_name,     DWRITE_FONT_WEIGHT_REGULAR,   12.0f, DWRITE_TEXT_ALIGNMENT_CENTER,   true);
     make_fmt(g_panel.fmt_sublabel, DWRITE_FONT_WEIGHT_REGULAR,   10.2f, DWRITE_TEXT_ALIGNMENT_CENTER,   true);
     make_fmt(g_panel.fmt_tooltip,  DWRITE_FONT_WEIGHT_REGULAR,   10.5f, DWRITE_TEXT_ALIGNMENT_CENTER,   true);
@@ -699,6 +700,16 @@ static void FormatSubLabel(const octans_device_view_t &d, wchar_t *buf, size_t c
         buf[cap - 1] = L'\0';
         return;
     }
+    if (d.id[0] && !strcmp(d.id, GetState().active_mouse) && octans_rapoo_air_max_model(d.vid, d.pid) &&
+        (d.cached_at_s || d.battery_percent < 0 ||
+         (d.updated_ms && GetTickCount64() - d.updated_ms >= OCTANS_MOUSE_IDLE_MS))) {
+        *semantic_kind = 3;
+        if (d.battery_percent >= 0)
+            _snwprintf(buf, cap - 1, L"%ls · %ls", Tr(STR_LAST_READING), Tr(STR_WAITING_FOR_REPORT));
+        else wcsncpy(buf, Tr(STR_WAITING_FOR_REPORT), cap - 1);
+        buf[cap - 1] = L'\0';
+        return;
+    }
     if (d.cached_at_s && d.battery_percent >= 0) {
         *semantic_kind = 3;
         if (conn[0]) _snwprintf(buf, cap - 1, L"%ls \u00b7 %ls", conn, Tr(STR_LAST_READING));
@@ -847,32 +858,6 @@ static void FormatTooltipDetail(const octans_device_view_t &d, wchar_t *buf, siz
     }
 }
 
-static void DrawTabularText(
-    ID2D1RenderTarget *ctx,
-    const wchar_t *text,
-    IDWriteTextFormat *fmt,
-    const D2D1_RECT_F &rect,
-    ID2D1Brush *brush
-) {
-    if (!ctx || !text || !fmt || !brush || !g_panel.dwrite_factory) return;
-    UINT32 len = static_cast<UINT32>(wcslen(text));
-    float w = rect.right - rect.left;
-    float h = rect.bottom - rect.top;
-    if (w <= 0.0f || h <= 0.0f) return;
-
-    ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(g_panel.dwrite_factory->CreateTextLayout(text, len, fmt, w, h, layout.Put()))) {
-        ctx->DrawText(text, len, fmt, rect, brush);
-        return;
-    }
-
-    if (g_panel.tabular_typo) {
-        DWRITE_TEXT_RANGE range = { 0, len };
-        layout->SetTypography(g_panel.tabular_typo.Get(), range);
-    }
-    ctx->DrawTextLayout(MakePt(rect.left, rect.top), layout.Get(), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-}
-
 /* Smooth left-to-right progressive text reveal (clipped precisely to centered layout bounds). */
 static void DrawProgressiveRevealText(
     ID2D1RenderTarget *ctx,
@@ -1013,7 +998,8 @@ static void RenderPanel(HDC paint_dc = nullptr) {
     );
 
     wchar_t count_buf[48] = {};
-    if (st.scan_phase == SCAN_ACTIVE) {
+    const bool checking = st.awaiting_panel_snapshot && !st.device_count && st.scan_phase == SCAN_IDLE;
+    if (st.scan_phase == SCAN_ACTIVE || checking) {
         wcsncpy(count_buf, Tr(STR_PANEL_SCANNING), 47);
     } else if (st.device_count == 1) {
         wcsncpy(count_buf, Tr(STR_PANEL_DEV_ONE), 47);
@@ -1045,7 +1031,7 @@ static void RenderPanel(HDC paint_dc = nullptr) {
         if (ref_badge_a < 0.99f) {
             D2D1_RECT_F cnt_rc = MakeRect(sub_rc.left, sub_rc.top - ref_badge_a * 2.5f, sub_rc.right, sub_rc.bottom - ref_badge_a * 2.5f);
             set_col(pal.text_secondary, 1.0f - ref_badge_a);
-            ctx->DrawText(count_buf, static_cast<UINT32>(wcslen(count_buf)), g_panel.fmt_subtitle.Get(), cnt_rc, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            DrawNumericLabel(g_panel.dwrite_factory.Get(), ctx, count_buf, g_panel.fmt_subtitle.Get(), cnt_rc, brush.Get());
         }
         if (ref_badge_a > 0.01f) {
             const wchar_t *ref_txt = Tr(STR_PANEL_REFRESHED);
@@ -1149,10 +1135,10 @@ static void RenderPanel(HDC paint_dc = nullptr) {
             const auto er = MakeRect(g_panel.grid_hit_rc.left, center.y + 26.f,
                                      g_panel.grid_hit_rc.right, center.y + 46.f);
             set_col(pal.text_secondary, label_a);
-            const wchar_t *empty_txt = Tr(STR_EMPTY_NO_WIRELESS);
+            const wchar_t *empty_txt = Tr(checking ? STR_SCAN_PHRASE_0 : STR_EMPTY_NO_WIRELESS);
             ctx->DrawText(empty_txt, static_cast<UINT32>(wcslen(empty_txt)), g_panel.fmt_name.Get(), er, brush.Get());
         }
-        if (!st.demo_hooks.on_action && button_a > .001f && g_panel.discover_btn_rc.right > g_panel.discover_btn_rc.left) {
+        if (!checking && !st.demo_hooks.on_action && button_a > .001f && g_panel.discover_btn_rc.right > g_panel.discover_btn_rc.left) {
             auto br = g_panel.discover_btn_rc;
             const float inset = 5.f * (1.f - button_a);
             br.left += inset;
@@ -1450,7 +1436,8 @@ static void RenderPanel(HDC paint_dc = nullptr) {
             }
             D2D1_RECT_F pct_rc = MakeRect(cr.left + 8.0f, cr.top + 76.0f, cr.right - 8.0f, cr.top + 101.0f);
             set_card_col(muted ? card_palette.text_muted : card_palette.text_primary);
-            DrawTabularText(ctx, pct_buf, g_panel.fmt_percent.Get(), pct_rc, brush.Get());
+            DrawBatteryText(g_panel.dwrite_factory.Get(), ctx, pct_buf, g_panel.fmt_percent.Get(),
+                            pct_rc, brush.Get(), g_panel.tabular_typo.Get());
 
             /* Single-line ellipsized device name */
             const wchar_t *name = d.name[0] ? d.name : Tr(STR_UNKNOWN_DEVICE);
@@ -1476,7 +1463,7 @@ static void RenderPanel(HDC paint_dc = nullptr) {
             } else {
                 set_card_col(card_palette.text_secondary);
             }
-            ctx->DrawText(sub_lbl, static_cast<UINT32>(wcslen(sub_lbl)), g_panel.fmt_sublabel.Get(), sub_lbl_rc, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            DrawNumericLabel(g_panel.dwrite_factory.Get(), ctx, sub_lbl, g_panel.fmt_sublabel.Get(), sub_lbl_rc, brush.Get());
 
             ctx->SetTransform(base_xf);
         }
@@ -1588,7 +1575,7 @@ static void RenderPanel(HDC paint_dc = nullptr) {
             wchar_t tip_text[160] = {};
             FormatTooltipDetail(td, tip_text, 160);
             set_col(pal.text_primary, ClampF(g_panel.tooltip_t, 0.0f, 1.0f) * 0.92f);
-            ctx->DrawText(tip_text, static_cast<UINT32>(wcslen(tip_text)), g_panel.fmt_tooltip.Get(), ftr, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            DrawNumericLabel(g_panel.dwrite_factory.Get(), ctx, tip_text, g_panel.fmt_tooltip.Get(), ftr, brush.Get());
         } else if (g_panel.hover_header_btn == 4 && st.auto_check_updates && st.update_available) {
             wchar_t vw[32] = {};
             MultiByteToWideChar(CP_UTF8, 0, st.update_version, -1, vw, 32);
@@ -1616,9 +1603,8 @@ static void RenderPanel(HDC paint_dc = nullptr) {
             set_col(pal.text_muted, footer_a * (1.f - ClampF(g_panel.tooltip_t, 0.f, 1.f)));
             const bool empty_hint = !show_done && st.device_count == 0 && st.scan_phase == SCAN_IDLE;
             if (empty_hint) ftr = MakeRect(fr.left + 7, fr.top, fr.right - 7, fr.bottom);
-            ctx->DrawText(idle_hint, static_cast<UINT32>(wcslen(idle_hint)),
-                          empty_hint ? g_panel.fmt_sublabel.Get() : g_panel.fmt_tooltip.Get(),
-                          ftr, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            DrawNumericLabel(g_panel.dwrite_factory.Get(), ctx, idle_hint,
+                             empty_hint ? g_panel.fmt_sublabel.Get() : g_panel.fmt_tooltip.Get(), ftr, brush.Get());
         }
     }
 
@@ -1940,7 +1926,7 @@ static void HitTestAt(float dip_x, float dip_y, int *out_card, int *out_header_b
         if (st.scan_phase != SCAN_IDLE) {
             return; /* Frosted scan overlay blocks card interaction while scanning */
         }
-        if (st.device_count == 0 && !st.demo_hooks.on_action && g_panel.scan_overlay_t < kScanButtonReady &&
+        if (st.device_count == 0 && !st.awaiting_panel_snapshot && !st.demo_hooks.on_action && g_panel.scan_overlay_t < kScanButtonReady &&
             PtInD2DRect(g_panel.discover_btn_rc, dip_x, dip_y)) {
             *out_header_btn = 3;
             return;
@@ -1979,11 +1965,10 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return 0;
             }
             if (wp == TIMER_HOVER) {
-                KillTimer(hwnd, TIMER_HOVER);
-                if (g_panel.hover_card >= 0) {
-                    g_panel.tooltip_card = g_panel.hover_card;
-                    StartAnimTimer();
-                }
+                if (!g_panel.want_visible || g_panel.hover_card < 0)
+                    KillTimer(hwnd, TIMER_HOVER);
+                else if (!g_panel.animating)
+                    RenderPanel();
                 return 0;
             }
             break;
@@ -2076,6 +2061,7 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (new_card >= 0) {
                     /* Dedicated bottom footer never occludes cards, so update immediately on hover! */
                     g_panel.tooltip_card = new_card;
+                    SetTimer(hwnd, TIMER_HOVER, 1000u, nullptr);
                 } else {
                     g_panel.tooltip_card = -1;
                 }
@@ -2371,7 +2357,7 @@ void PanelShow(int anchor_x, int anchor_y, bool toggle_if_visible,
         }
         ApplyWindowBoundsForAnim();
         ShowWindow(g_panel.hwnd, SW_SHOW);
-        SyncDisplayScope();
+        OnPanelOpened();
         RenderPanel();
     } else {
         ApplyWindowBoundsForAnim();

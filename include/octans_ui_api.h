@@ -19,7 +19,7 @@ extern "C" {
  * - UI -> Backend callbacks (octans_backend_ops_t) must return quickly without blocking
  *   the UI render/message thread on HID I/O; backend dispatches async work internally.
  */
-#define OCTANS_UI_API_VERSION 3
+#define OCTANS_UI_API_VERSION 4
 
 /** Peripheral category used by UI to render device vector glyphs. */
 typedef enum octans_device_kind {
@@ -76,8 +76,9 @@ typedef struct octans_device_view {
     int8_t battery_case;               /**< Charging case percent, -1 when not reported. */
     uint8_t battery_parts;             /**< 1 when the component levels above are populated. */
     uint32_t cached_at_s;
-    uint8_t startup_preview;           /**< 1 = live startup preview, 2 = withdraw preview. Neither completes scanning. */
-    uint8_t reserved_pad[3];
+    uint8_t cached_reading;             /**< 1 = 保留的历史样本，不是新的硬件上报事件。 */
+    uint8_t startup_preview;           /**< 1 = 启动实时预览，2 = 撤回预览；两者都不代表扫描完成。 */
+    uint8_t reserved_pad[2];
 } octans_device_view_t;
 
 #define OCTANS_DIAG_AGENT_PROBE 2

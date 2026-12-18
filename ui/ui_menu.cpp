@@ -152,6 +152,7 @@ struct MenuState {
     ComPtr<ID2D1DCRenderTarget> rt;
     ComPtr<ID2D1StrokeStyle> round_stroke;
     ComPtr<IDWriteFactory> dwrite;
+    unsigned font_revision = 0;
     ComPtr<IDWriteTextFormat> fmt_item;
     ComPtr<IDWriteTextFormat> fmt_dev_name;
     ComPtr<IDWriteTextFormat> fmt_small;
@@ -709,6 +710,10 @@ static bool EnsureMenuResources(MenuState &m) {
         sp.endCap = D2D1_CAP_STYLE_ROUND;
         sp.lineJoin = D2D1_LINE_JOIN_ROUND;
         m.d2d_factory->CreateStrokeStyle(sp, nullptr, 0, m.round_stroke.Put());
+    }
+    if (m.font_revision != GetState().font_revision) {
+        m.font_revision = GetState().font_revision;
+        m.dwrite.Reset();
     }
     if (!m.dwrite) {
         if (FAILED(DWriteCreateFactory(

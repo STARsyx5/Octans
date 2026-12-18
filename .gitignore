@@ -37,3 +37,7 @@ out/
 *.ilk
 *.exp
 *.res
+
+# 设备扫描回放的隔离配置
+octans-scan-*.tmp/
+*.tmp

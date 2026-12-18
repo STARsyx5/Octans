@@ -66,6 +66,10 @@ void octans_merge_apply(octans_merge_state_t *m,
                         uint64_t now_ms);
 void octans_merge_apply_partial(octans_merge_state_t *m, const octans_proto_reading_t *reading, uint64_t now_ms);
 
+/** 返回同一物理组和稳定实例已确认的类型；未知实例返回 OCTANS_DEV_UNKNOWN。 */
+octans_device_kind_t octans_merge_cached_kind(const octans_merge_state_t *m,
+                                               const char *stable_id, const char *input_group);
+
 /** 将同一物理鼠标的最近有效缓存恢复到读数中；返回是否命中。 */
 int octans_merge_retain_mouse(const octans_merge_state_t *m, octans_proto_reading_t *reading,
                               uint64_t now_ms, uint64_t max_age_ms);

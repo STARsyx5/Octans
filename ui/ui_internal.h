@@ -367,7 +367,14 @@ int NebulaInkStep(const char *id);
 void PreviewNebulaInk(const char *id, float amount);
 
 /* Global UI state owned by ui_api.cpp and shared with ui_panel/ui_tray. */
+struct FontPrefs {
+    wchar_t family[128] = {};
+    bool mono_digits = false;
+};
+
 struct UiState : DisplayPrefs {
+    FontPrefs fonts;
+    unsigned font_revision = 0;
     DeviceDisplay displays[MAX_DEVICES] = {};
     int nebula_ink_step = -1;
     char ink_preview_id[64] = {};
@@ -383,6 +390,7 @@ struct UiState : DisplayPrefs {
     uint64_t scan_started_ms = 0;
     uint64_t scan_completed_ms = 0;
     bool refresh_pending = false;
+    bool awaiting_panel_snapshot = false;
     uint64_t last_inactive_hide_ms = 0;
     TrayStyle tray_style = TRAY_STYLE_OCTANS;
     UiLanguage language = UI_LANG_ZH_CN;
@@ -476,6 +484,7 @@ UiState &GetState();
 /* Multi-pin, hidden, custom icon, per-device style/scale & alert helpers */
 bool IsDevicePinned(const UiState &st, const char *device_id);
 void SyncDisplayScope();
+void OnPanelOpened();
 void OnPanelClosed();
 bool IsDeviceHidden(const UiState &st, const char *device_id);
 bool HasDeviceKindOverride(const UiState &st, const char *device_id);
@@ -514,6 +523,7 @@ void ActionTaskbarLeftClick(int anchor_x, int anchor_y, const char *device_id);
 void ActionTaskbarRightClick(int screen_x, int screen_y, const char *device_id);
 void ActionTaskbarAvailabilityChanged();
 void ActionSetLanguage(UiLanguage lang);
+void ActionSetFonts(const FontPrefs &prefs);
 void ActionShowAboutDialog();
 void ActionShowFeedbackWindow(HMONITOR monitor);
 using DiagnosticHandler = void (*)(int, const char *, size_t);

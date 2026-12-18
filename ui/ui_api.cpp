@@ -35,6 +35,7 @@ static constexpr UINT_PTR TIMER_SCAN_WATCHDOG     = 7;
 static constexpr UINT_PTR TIMER_TASKBAR_REFRESH   = 8;
 static constexpr UINT_PTR TIMER_DIAG_SETTLE       = 9;
 static constexpr UINT_PTR TIMER_MOUSE_IDLE        = 10;
+static constexpr UINT_PTR TIMER_PANEL_SNAPSHOT    = 11;
 static constexpr uint64_t kAutoUpdateIntervalSec = 86400ULL;
 static octans_device_view_t g_deferred_devices[OCTANS_SNAPSHOT_CAP] = {};
 static size_t g_deferred_count = 0;
@@ -268,6 +269,10 @@ static void LoadUiConfig() {
     GetUiIniPath(dir, ini);
 
     LoadDeviceDisplays(ini);
+    auto &fonts = g_state.fonts;
+    GetPrivateProfileStringW(L"UI", L"FontFamily", L"", fonts.family, ARRAYSIZE(fonts.family), ini);
+    if (!IsSystemFont(fonts.family)) fonts.family[0] = L'\0';
+    fonts.mono_digits = GetPrivateProfileIntW(L"UI", L"MonospaceDigits", 0, ini) != 0;
     int poll_interval_seconds = static_cast<int>(GetPrivateProfileIntW(L"General", L"PollIntervalSeconds", 15, ini));
     if (poll_interval_seconds < 15) poll_interval_seconds = 15;
     if (poll_interval_seconds > 300) poll_interval_seconds = 300;
@@ -731,13 +736,31 @@ static UiState::DeviceAlertLatch *FindOrCreateAlertLatch(const char *device_id) 
     return &g_state.alert_latches[slot];
 }
 
+static void CommitDisplayedLowBatteryAlerts(const TrayNotificationBatch &batch, void *) {
+    /* 只锁存本次通知实际列出的设备；未列出的设备留到后续请求，不能被聚合通知吞掉。 */
+    for (size_t i = 0; i < batch.count && i < MAX_DEVICES; ++i) {
+        const char *id = batch.ids[i];
+        for (size_t j = 0; j < g_state.device_count && j < MAX_DEVICES; ++j) {
+            const octans_device_view_t &d = g_state.devices[j];
+            if (strcmp(d.id, id) || d.cached_at_s || d.cached_reading ||
+                !IsDeviceAlertEnabled(g_state, d.id)) continue;
+            int reset_pct = GetDeviceAlertThreshold(g_state, d.id) + kAlertHysteresisPct;
+            if (reset_pct > 100) reset_pct = 100;
+            if (d.power_state != OCTANS_PWR_DISCHARGING || d.battery_percent < 0 ||
+                d.battery_percent >= reset_pct) continue;
+            auto *latch = FindOrCreateAlertLatch(d.id);
+            if (latch) latch->alerted = true;
+        }
+    }
+}
+
 static void EvaluateLowBatteryAlerts() {
     size_t trig[MAX_DEVICES];
     size_t trig_n = 0;
 
     for (size_t i = 0; i < g_state.device_count && i < MAX_DEVICES; ++i) {
         const octans_device_view_t &d = g_state.devices[i];
-        if (!d.id[0] || d.cached_at_s) continue;
+        if (!d.id[0] || d.cached_at_s || d.cached_reading) continue;
         auto *latch = FindOrCreateAlertLatch(d.id);
         if (!latch) continue;
 
@@ -762,47 +785,51 @@ static void EvaluateLowBatteryAlerts() {
             d.battery_percent >= 0 &&
             d.battery_percent <= thr &&
             !latch->alerted) {
-            latch->alerted = true;
             trig[trig_n++] = i;
         }
     }
 
-    if (trig_n == 0) return;
+    if (trig_n == 0 || TrayHasPendingBalloon()) return;
 
+    /* \u8bf7\u6c42\u88ab\u63a5\u53d7\u4ec5\u8868\u793a\u8fdb\u5165\u5f85\u5c55\u793a\u72b6\u6001\uff1b\u771f\u6b63\u6536\u5230 NIN_BALLOONSHOW \u540e\u624d\u9501\u5b58\u3002 */
     wchar_t body[256] = {};
+    TrayNotificationBatch batch = {};
     if (trig_n == 1) {
         const octans_device_view_t &d = g_state.devices[trig[0]];
+        snprintf(batch.ids[0], sizeof(batch.ids[0]), "%s", d.id);
+        batch.count = 1;
         const wchar_t *nm = d.name[0] ? d.name : Tr(STR_GENERIC_PERIPH);
         _snwprintf(body, 255, Tr(STR_LOW_BAT_BODY_ONE_FMT),
                    nm, static_cast<int>(d.battery_percent));
         body[255] = L'\0';
-        TrayShowWarningBalloon(d.id, Tr(STR_LOW_BAT_TITLE), body);
-        return;
-    }
-
-    size_t pos = 0;
-    size_t shown = 0;
-    for (size_t k = 0; k < trig_n; ++k) {
-        const octans_device_view_t &d = g_state.devices[trig[k]];
-        const wchar_t *nm = d.name[0] ? d.name : Tr(STR_GENERIC_DEV_SHORT);
-        wchar_t item[96] = {};
-        _snwprintf(item, 95, L"%ls%ls (%d%%)", (shown > 0 ? L"\u3001" : L""), nm, static_cast<int>(d.battery_percent));
-        item[95] = L'\0';
-        size_t ilen = wcslen(item);
-        if (pos + ilen + 48 >= 255) break;
-        wmemcpy(body + pos, item, ilen);
-        pos += ilen;
-        body[pos] = L'\0';
-        shown++;
-    }
-    if (shown < trig_n) {
-        _snwprintf(body + pos, 255 - pos, Tr(STR_LOW_BAT_DEVS_AND_MORE_FMT),
-                   static_cast<unsigned>(trig_n));
     } else {
-        _snwprintf(body + pos, 255 - pos, Tr(STR_LOW_BAT_DEVS_LOW_END));
+        size_t pos = 0;
+        size_t shown = 0;
+        for (size_t k = 0; k < trig_n; ++k) {
+            const octans_device_view_t &d = g_state.devices[trig[k]];
+            const wchar_t *nm = d.name[0] ? d.name : Tr(STR_GENERIC_DEV_SHORT);
+            wchar_t item[96] = {};
+            _snwprintf(item, 95, L"%ls%ls (%d%%)", (shown > 0 ? L"\u3001" : L""), nm, static_cast<int>(d.battery_percent));
+            item[95] = L'\0';
+            size_t ilen = wcslen(item);
+            if (pos + ilen + 48 >= 255) break;
+            wmemcpy(body + pos, item, ilen);
+            pos += ilen;
+            body[pos] = L'\0';
+            snprintf(batch.ids[batch.count], sizeof(batch.ids[batch.count]), "%s", d.id);
+            ++batch.count;
+            ++shown;
+        }
+        if (shown < trig_n) {
+            _snwprintf(body + pos, 255 - pos, Tr(STR_LOW_BAT_DEVS_AND_MORE_FMT),
+                       static_cast<unsigned>(trig_n));
+        } else {
+            _snwprintf(body + pos, 255 - pos, Tr(STR_LOW_BAT_DEVS_LOW_END));
+        }
+        body[255] = L'\0';
     }
-    body[255] = L'\0';
-    TrayShowWarningBalloon(g_state.devices[trig[0]].id, Tr(STR_LOW_BAT_TITLE_MULTI), body);
+    const wchar_t *title = trig_n == 1 ? Tr(STR_LOW_BAT_TITLE) : Tr(STR_LOW_BAT_TITLE_MULTI);
+    TrayShowWarningBalloon(batch, title, body, CommitDisplayedLowBatteryAlerts, nullptr);
 }
 
 size_t CountActivePinnedDevices(const UiState &st) {
@@ -880,7 +907,21 @@ static void KeepExternalDevices() {
     g_state.device_count = visible;
 }
 
+static void FinishPanelWait() {
+    if (!g_state.awaiting_panel_snapshot) return;
+    g_state.awaiting_panel_snapshot = false;
+    if (g_state.host_hwnd) KillTimer(g_state.host_hwnd, TIMER_PANEL_SNAPSHOT);
+}
+
+void OnPanelOpened() {
+    if (!g_update_display) return;
+    if (!g_state.device_count && g_state.host_hwnd && !g_state.demo_hooks.on_action)
+        g_state.awaiting_panel_snapshot = SetTimer(g_state.host_hwnd, TIMER_PANEL_SNAPSHOT, 60000u, nullptr) != 0;
+    SyncDisplayScope();
+}
+
 void OnPanelClosed() {
+    FinishPanelWait();
     if (!g_update_display) return;
     SyncDisplayScope();
     KeepExternalDevices();
@@ -902,29 +943,29 @@ static void FilterAndStoreDevices(const octans_device_view_t *devices, size_t co
     }
     size_t out_n = 0;
     if (devices) {
-        /* Filter the whole backend snapshot before applying the display cap.
-         * Preserve ordinary panel ordering unless capacity is under pressure. */
-        for (int tier = 0; tier < (count > MAX_DEVICES ? 4 : 1); ++tier)
-        for (size_t i = 0; i < count && out_n < MAX_DEVICES; ++i) {
-            if (devices[i].power_state == OCTANS_PWR_OFFLINE && !strcmp(g_state.last_mouse.id, devices[i].id))
-                g_state.last_mouse.id[0] = '\0';
-            if (IsDeviceHidden(g_state, devices[i].id)) continue;
-            if (!octans_mouse_visible(&devices[i], nullptr)) continue;
-            if (devices[i].kind == OCTANS_DEV_MOUSE && devices[i].battery_percent < 0 &&
-                strcmp(g_state.active_mouse, devices[i].id)) continue;
-            if (count > MAX_DEVICES) {
-                bool live = devices[i].power_state != OCTANS_PWR_OFFLINE &&
-                            devices[i].power_state != OCTANS_PWR_SLEEPING;
-                int rank = (IsDevicePinned(g_state, devices[i].id) ? 0 : 2) + (live ? 0 : 1);
-                if (rank != tier) continue;
+        /* 先过滤完整快照；仅容量不足时按上游规则优先保留固定和在线设备。 */
+        for (int tier = 0; tier < (count > MAX_DEVICES ? 4 : 1); ++tier) {
+            for (size_t i = 0; i < count && out_n < MAX_DEVICES; ++i) {
+                if (devices[i].power_state == OCTANS_PWR_OFFLINE && !strcmp(g_state.last_mouse.id, devices[i].id))
+                    g_state.last_mouse.id[0] = '\0';
+                if (IsDeviceHidden(g_state, devices[i].id)) continue;
+                if (!octans_mouse_visible(&devices[i], nullptr)) continue;
+                if (devices[i].kind == OCTANS_DEV_MOUSE && devices[i].battery_percent < 0 &&
+                    strcmp(g_state.active_mouse, devices[i].id)) continue;
+                if (count > MAX_DEVICES) {
+                    bool live = devices[i].power_state != OCTANS_PWR_OFFLINE &&
+                                devices[i].power_state != OCTANS_PWR_SLEEPING;
+                    int rank = (IsDevicePinned(g_state, devices[i].id) ? 0 : 2) + (live ? 0 : 1);
+                    if (rank != tier) continue;
+                }
+                g_state.raw_kinds[out_n] = devices[i].kind;
+                g_state.devices[out_n] = devices[i];
+                octans_device_kind_t ov = GetDeviceKindOverride(g_state, devices[i].id);
+                if (ov != OCTANS_DEV_UNKNOWN) {
+                    g_state.devices[out_n].kind = ov;
+                }
+                out_n++;
             }
-            g_state.raw_kinds[out_n] = devices[i].kind;
-            g_state.devices[out_n] = devices[i];
-            octans_device_kind_t ov = GetDeviceKindOverride(g_state, devices[i].id);
-            if (ov != OCTANS_DEV_UNKNOWN) {
-                g_state.devices[out_n].kind = ov;
-            }
-            out_n++;
         }
     }
     g_state.device_count = out_n;
@@ -1017,6 +1058,7 @@ static void ApplyDeviceSnapshotOnUiThread(const octans_device_view_t *devices, s
         return;
     }
 
+    FinishPanelWait();
     /* During active scan while panel is visible: immediately reflect discovered devices behind
      * the frosted scan veil so the user sees them appearing live, while keeping the scan overlay
      * active for at least 1150ms before smoothly playing the "扫描完成" confirmation bloom. */
@@ -1034,6 +1076,7 @@ static void ApplyDeviceSnapshotOnUiThread(const octans_device_view_t *devices, s
             }
             g_deferred_count = count;
             g_has_deferred = true;
+            EvaluateLowBatteryAlerts();
             SetTimer(g_state.host_hwnd, TIMER_SCAN_SETTLE, static_cast<UINT>(1150ULL - elapsed), nullptr);
             return;
         }
@@ -1363,11 +1406,9 @@ void ActionSetDeviceAlert(const char *device_id, bool enabled, int threshold) {
         g_state.alert_configs[slot].threshold = static_cast<uint8_t>(threshold);
     }
 
-    /* Reset latch when disabled so re-enabling behaves predictably */
-    if (!enabled) {
-        auto *latch = FindOrCreateAlertLatch(device_id);
-        if (latch) latch->alerted = false;
-    }
+    /* 修改开关或阈值都重新评估；显式配置操作应允许在仍低电量时重新提醒。 */
+    auto *latch = FindOrCreateAlertLatch(device_id);
+    if (latch) latch->alerted = false;
 
     if (g_state.demo_hooks.on_action == nullptr) {
         wchar_t dir[MAX_PATH] = {};
@@ -1386,6 +1427,7 @@ void ActionSetDeviceAlert(const char *device_id, bool enabled, int threshold) {
             }
         }
     }
+    EvaluateLowBatteryAlerts();
 }
 
 static bool RegisterInput(USHORT usage, bool enable) {
@@ -1818,6 +1860,23 @@ void ApplyDisplay(const char *id, const DisplayPrefs &prefs, unsigned fields) {
     SyncDisplay();
 }
 
+void ActionSetFonts(const FontPrefs &prefs) {
+    if (!wcscmp(g_state.fonts.family, prefs.family) && g_state.fonts.mono_digits == prefs.mono_digits) return;
+    g_state.fonts = prefs;
+    ++g_state.font_revision;
+    if (!g_state.demo_hooks.on_action) {
+        wchar_t dir[MAX_PATH] = {}, ini[MAX_PATH] = {};
+        GetUiIniPath(dir, ini);
+        if (dir[0]) CreateDirectoryW(dir, nullptr);
+        WritePrivateProfileStringW(L"UI", L"FontFamily", prefs.family, ini);
+        WritePrivateProfileStringW(L"UI", L"MonospaceDigits", prefs.mono_digits ? L"1" : L"0", ini);
+    }
+    PanelReleaseIdleResources();
+    PanelOnPinnedChanged();
+    TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
+    if (g_state.active_menu_hwnd) InvalidateRect(g_state.active_menu_hwnd, nullptr, FALSE);
+}
+
 void ActionSetLanguage(UiLanguage lang) {
     if (static_cast<uint8_t>(lang) >= UI_LANG_COUNT) lang = UI_LANG_ZH_CN;
     if (g_state.language == lang) return;
@@ -2036,6 +2095,11 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HandleInput(reinterpret_cast<HRAWINPUT>(lp));
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_TIMER:
+            if (wp == TIMER_PANEL_SNAPSHOT) {
+                FinishPanelWait();
+                PanelOnPinnedChanged();
+                return 0;
+            }
             if (wp == TIMER_MOUSE_IDLE) {
                 KillTimer(hwnd, TIMER_MOUSE_IDLE);
                 SetActiveMouse("");
@@ -2048,6 +2112,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     FilterAndStoreDevices(g_deferred_devices, g_deferred_count);
                     PanelOnDevicesChanged(g_state.devices, g_state.device_count);
                     TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
+                    EvaluateLowBatteryAlerts();
                 }
                 CompleteScanTransition();
                 return 0;
@@ -2123,6 +2188,10 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_TRAY_CALLBACK: {
             UINT ev = LOWORD(lp);
             UINT clicked_uid = HIWORD(lp);
+            if (ev == NIN_BALLOONSHOW || ev == NIN_BALLOONHIDE ||
+                ev == NIN_BALLOONTIMEOUT || ev == NIN_BALLOONUSERCLICK) {
+                TrayOnBalloonEvent(clicked_uid, ev);
+            }
             if (ev == WM_MOUSEMOVE || ev == NIN_POPUPOPEN) {
                 WatchTrayPress(clicked_uid);
                 return 0;
@@ -2141,9 +2210,36 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (ev == NIN_BALLOONUSERCLICK) {
+                /* Shell 可在 NIM_MODIFY 内同步进入此分支；等请求返回后再取设备身份并打开面板。 */
+                if (TrayIsBalloonRequestInProgress()) {
+                    TrayDeferBalloonClick(clicked_uid);
+                    return 0;
+                }
                 bool was_vis = PanelIsVisible();
-                POINT anchor = TrayGetAnchorPoint(clicked_uid);
-                PanelShow(anchor.x, anchor.y, false, clicked_uid);
+                char notified_device_id[64] = {};
+                const bool has_notified_device =
+                    TrayGetPendingBalloonDeviceId(clicked_uid, notified_device_id, sizeof(notified_device_id));
+                TrayCancelPendingBalloon();
+                if (TrayIsNotificationUid(clicked_uid)) {
+                    int idx = -1;
+                    if (has_notified_device) {
+                        for (size_t i = 0; i < g_state.device_count; ++i) {
+                            if (strcmp(g_state.devices[i].id, notified_device_id) == 0) {
+                                idx = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                    } else {
+                        idx = SelectFallbackTrayDeviceIndex(g_state.devices, g_state.device_count);
+                    }
+                    const char *device_id = idx >= 0 ? g_state.devices[idx].id : nullptr;
+                    POINT anchor = {};
+                    if (!TrayGetTaskbarAnchorPoint(&anchor)) GetCursorPos(&anchor);
+                    PanelShow(anchor.x, anchor.y, false, 0, device_id);
+                } else {
+                    POINT anchor = TrayGetAnchorPoint(clicked_uid);
+                    PanelShow(anchor.x, anchor.y, false, clicked_uid);
+                }
                 MaybeAutoRefreshEmptyPanelOnShow(was_vis);
                 return 0;
             }
@@ -2276,7 +2372,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } /* namespace octans_ui */
 
 /* ============================================================================
- * Public extern "C" ABI (include/octans_ui_api.h — OCTANS_UI_API_VERSION == 1)
+ * Public extern "C" ABI（include/octans_ui_api.h，必须与后端同版本构建）
  * ============================================================================ */
 
 extern "C" int octans_ui_init(const octans_backend_ops_t *ops, void *backend_ctx) {

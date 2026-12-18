@@ -10,6 +10,8 @@
 namespace octans_ui {
 
 static constexpr UINT kSlotUidBase = 10;
+static constexpr UINT kNotificationUid = 1;
+static constexpr UINT kHostNotificationTimer = 12;
 
 /* Stable per-slot GUIDs so Windows 11 permanently remembers taskbar promotion once dragged out of '^' */
 static GUID MakeSlotGuid(uint8_t slot_index) {
@@ -38,6 +40,7 @@ struct TraySlot {
     int sig_size = -1;
     int sig_dark = -1;
     int sig_px = 0;
+    unsigned font_revision = 0;
     wchar_t last_tip[128] = {};
 };
 
@@ -52,6 +55,27 @@ struct TrayContext {
 };
 
 static TrayContext g_tray;
+/* 通知载体独立于可见设备槽位；纯任务栏模式可能分离全部设备图标。 */
+static TraySlot g_notification_slot;
+struct PendingBalloon {
+    wchar_t body[256] = {};
+    const wchar_t *title = nullptr;
+    wchar_t title_storage[64] = {};
+    char device_id[64] = {};
+    UINT tray_uid = 0;
+    unsigned attempts = 0;
+    TrayNotificationBatch batch = {};
+    TrayBalloonCommitFn commit = nullptr;
+    void *commit_userdata = nullptr;
+    uint64_t request_id = 0;
+    bool active = false;
+    bool shown = false;
+    bool hidden = false;
+};
+static PendingBalloon g_pending_balloon;
+static bool g_requesting_balloon = false;
+static uint64_t g_balloon_request_id = 0;
+static void RemoveNotificationSlot();
 
 static bool DetectTaskbarDarkMode() {
     /* Manual Light/Dark in Settings must drive tray icons and the taskbar capsule too;
@@ -382,7 +406,7 @@ static HICON RenderTrayIcon(
                         }
                     }
                 }
-                if (nlen == 1) {
+                if (nlen == 1 && !GetState().fonts.mono_digits) {
                     font_sz *= 1.08f;
                 }
 
@@ -636,7 +660,7 @@ static HICON RenderTrayIcon(
                         }
                     }
                 }
-                if (nlen == 1) {
+                if (nlen == 1 && !GetState().fonts.mono_digits) {
                     font_sz *= 1.06f;
                     if (font_sz * 0.690f > band_h) {
                         font_sz = band_h / 0.690f;
@@ -993,7 +1017,7 @@ static bool EnsureTraySlotIcon(
     int k_dark  = tb_dark ? 1 : 0;
     if (style == TRAY_STYLE_NEBULA && dev) k_dark += 2 * NebulaInkStep(dev->id);
 
-    bool icon_dirty = (!slot.hicon ||
+    bool icon_dirty = (!slot.hicon || slot.font_revision != GetState().font_revision ||
                        slot.sig_kind != k_kind || slot.sig_pct != k_pct ||
                        slot.sig_pwr != k_pwr || slot.sig_low != k_low ||
                        slot.sig_style != k_style || slot.sig_size != k_size ||
@@ -1022,6 +1046,7 @@ static bool EnsureTraySlotIcon(
             slot.sig_size = k_size;
             slot.sig_dark = k_dark;
             slot.sig_px = icon_px;
+            slot.font_revision = GetState().font_revision;
         }
     }
     return icon_dirty;
@@ -1162,11 +1187,13 @@ static void UpdateTrayInitRetry(bool failed) {
 bool TrayInit(HWND host_hwnd) {
     StopTrayInitRetry();
     g_tray.host_hwnd = host_hwnd;
+    TrayCancelPendingBalloon();
     retry_left = 15;
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         g_tray.slots[i] = {};
         DeleteTraySlotIdentities(host_hwnd, i);
     }
+    RemoveNotificationSlot();
 
     const UiState &st = GetState();
     if (st.display_mode == DISPLAY_MODE_TASKBAR_ONLY && st.taskbar_display[0]) {
@@ -1185,10 +1212,12 @@ bool TrayInit(HWND host_hwnd) {
 
 void TrayShutdown() {
     StopTrayInitRetry();
+    TrayCancelPendingBalloon();
     ShutdownTaskbarBattery();
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         RemoveTraySlot(g_tray.slots[i]);
     }
+    RemoveNotificationSlot();
     g_tray.round_stroke.Reset();
     g_tray.dwrite_factory.Reset();
     g_tray.d2d_factory.Reset();
@@ -1348,8 +1377,10 @@ void TraySyncAll(
 
 void TrayHandleTaskbarCreated() {
     StopTrayInitRetry();
+    TrayCancelPendingBalloon();
     retry_left = 15;
     ShutdownTaskbarBattery();
+    RemoveNotificationSlot();
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         DeleteTraySlotIdentities(g_tray.host_hwnd, i);
         g_tray.slots[i].active = false;
@@ -1550,29 +1581,7 @@ void TrayReleaseRenderCache() {
     g_tray.d2d_factory.Reset();
 }
 
-void TrayShowWarningBalloon(const char *preferred_device_id, const wchar_t *title, const wchar_t *body) {
-    if (!g_tray.host_hwnd || !title || !body || !body[0]) return;
-
-    int slot_idx = -1;
-    if (preferred_device_id && preferred_device_id[0]) {
-        for (size_t i = 0; i < MAX_DEVICES; ++i) {
-            if (g_tray.slots[i].active && strcmp(g_tray.slots[i].device_id, preferred_device_id) == 0) {
-                slot_idx = static_cast<int>(i);
-                break;
-            }
-        }
-    }
-    if (slot_idx < 0) {
-        for (size_t i = 0; i < MAX_DEVICES; ++i) {
-            if (g_tray.slots[i].active) {
-                slot_idx = static_cast<int>(i);
-                break;
-            }
-        }
-    }
-    if (slot_idx < 0) return;
-
-    const TraySlot &slot = g_tray.slots[slot_idx];
+static bool NotifyIcon(const TraySlot &slot, const wchar_t *title, const wchar_t *body) {
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = g_tray.host_hwnd;
@@ -1587,7 +1596,271 @@ void TrayShowWarningBalloon(const char *preferred_device_id, const wchar_t *titl
     nid.szInfoTitle[63] = L'\0';
     wcsncpy(nid.szInfo, body, 255);
     nid.szInfo[255] = L'\0';
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    return Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
+}
+
+static void RemoveNotificationSlot() {
+    if (g_tray.host_hwnd) {
+        NOTIFYICONDATAW nid = {};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = g_tray.host_hwnd;
+        nid.uID = kNotificationUid;
+        nid.uFlags = NIF_GUID;
+        nid.guidItem = MakeSlotGuid(0xFFu);
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        nid.uFlags = 0;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    if (g_notification_slot.hicon) DestroyIcon(g_notification_slot.hicon);
+    g_notification_slot = {};
+}
+
+static bool EnsureNotificationSlot() {
+    if (!g_tray.host_hwnd) return false;
+    if (!g_notification_slot.active) {
+        RemoveNotificationSlot();
+        TraySlot fresh = {};
+        fresh.uid = kNotificationUid;
+        fresh.use_guid = true;
+        fresh.guid = MakeSlotGuid(0xFFu);
+        HICON icon = RenderTrayIcon(nullptr, GetState().tray_style, GetState().tray_scale,
+                                    GetTrayIconPx(GetTaskbarDpi()), DetectTaskbarDarkMode());
+        NOTIFYICONDATAW nid = {};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = g_tray.host_hwnd;
+        nid.uID = fresh.uid;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID | NIF_STATE;
+        nid.uCallbackMessage = WM_APP_TRAY_CALLBACK;
+        nid.guidItem = fresh.guid;
+        nid.dwStateMask = NIS_HIDDEN;
+        nid.dwState = NIS_HIDDEN;
+        nid.hIcon = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+        wcsncpy(nid.szTip, L"Octans", 127);
+        nid.szTip[127] = L'\0';
+        BOOL ok = Shell_NotifyIconW(NIM_ADD, &nid);
+        if (!ok) {
+            NOTIFYICONDATAW del = {};
+            del.cbSize = sizeof(del);
+            del.hWnd = g_tray.host_hwnd;
+            del.uID = fresh.uid;
+            del.uFlags = NIF_GUID;
+            del.guidItem = fresh.guid;
+            Shell_NotifyIconW(NIM_DELETE, &del);
+            nid.uFlags &= ~static_cast<UINT>(NIF_GUID);
+            ok = Shell_NotifyIconW(NIM_ADD, &nid);
+            fresh.use_guid = false;
+        }
+        if (!ok) {
+            if (icon) DestroyIcon(icon);
+            return false;
+        }
+        fresh.hicon = icon;
+
+        NOTIFYICONDATAW version = {};
+        version.cbSize = sizeof(version);
+        version.hWnd = g_tray.host_hwnd;
+        version.uID = fresh.uid;
+        version.uVersion = NOTIFYICON_VERSION_4;
+        if (fresh.use_guid) {
+            version.uFlags = NIF_GUID;
+            version.guidItem = fresh.guid;
+        }
+        Shell_NotifyIconW(NIM_SETVERSION, &version);
+        g_notification_slot = fresh;
+        g_notification_slot.active = true;
+    }
+    return true;
+}
+
+bool TrayIsNotificationUid(UINT tray_uid) {
+    return tray_uid == kNotificationUid;
+}
+
+bool TrayHasPendingBalloon() {
+    return g_pending_balloon.active;
+}
+
+bool TrayIsBalloonRequestInProgress() {
+    return g_requesting_balloon;
+}
+
+static void CancelNotificationTimer() {
+    if (g_tray.host_hwnd) KillTimer(g_tray.host_hwnd, kHostNotificationTimer);
+}
+
+void TrayCancelPendingBalloon() {
+    CancelNotificationTimer();
+    g_pending_balloon = {};
+}
+
+bool TrayGetPendingBalloonDeviceId(UINT tray_uid, char *out, size_t out_cap) {
+    if (!g_pending_balloon.active || g_pending_balloon.tray_uid != tray_uid || !out || out_cap == 0) return false;
+    snprintf(out, out_cap, "%s", g_pending_balloon.device_id);
+    return out[0] != '\0';
+}
+
+void TrayDeferBalloonClick(UINT tray_uid) {
+    /* Shell 可能在 NIM_MODIFY 内同步派发点击；UI 必须等本次请求返回后再处理。 */
+    PostMessageW(g_tray.host_hwnd, WM_APP_TRAY_CALLBACK, tray_uid, MAKELPARAM(NIN_BALLOONUSERCLICK, tray_uid));
+}
+
+static void ClearBalloonForUid(UINT tray_uid) {
+    if (!g_tray.host_hwnd) return;
+    const TraySlot *slot = nullptr;
+    if (tray_uid == kNotificationUid) {
+        slot = &g_notification_slot;
+    } else if (tray_uid >= kSlotUidBase && (tray_uid - kSlotUidBase) < MAX_DEVICES) {
+        slot = &g_tray.slots[tray_uid - kSlotUidBase];
+    }
+    if (slot && slot->active) NotifyIcon(*slot, L"", L"");
+}
+
+static void CALLBACK NotificationRetryProc(HWND host, UINT, UINT_PTR id, DWORD) {
+    if (host != g_tray.host_hwnd || id != kHostNotificationTimer || !g_pending_balloon.active) return;
+    KillTimer(host, id);
+    if (g_pending_balloon.attempts >= 3u) {
+        /* 免打扰可能让每次请求都静默失败；限制单次低电量周期的重试次数。 */
+        TrayCancelPendingBalloon();
+        return;
+    }
+    /* 重试参数来自全局缓冲区，先复制，避免 TrayShowWarningBalloon 回写时发生重叠复制。 */
+    PendingBalloon retry = g_pending_balloon;
+    retry.title = retry.title_storage;
+    const unsigned attempts = retry.attempts;
+    TrayCancelPendingBalloon();
+    TrayShowWarningBalloon(retry.batch, retry.title, retry.body, retry.commit, retry.commit_userdata, attempts + 1u);
+}
+
+static void CALLBACK NotificationWatchdogProc(HWND host, UINT, UINT_PTR id, DWORD) {
+    if (host != g_tray.host_hwnd || id != kHostNotificationTimer || !g_pending_balloon.active) return;
+    KillTimer(host, id);
+    UINT uid = g_pending_balloon.tray_uid;
+    /* 没有展示回调也可能是系统静默丢弃；释放待展示状态，让后续新采样可以再次请求。 */
+    TrayCancelPendingBalloon();
+    ClearBalloonForUid(uid);
+}
+
+bool TrayShowWarningBalloon(const TrayNotificationBatch &batch, const wchar_t *title, const wchar_t *body,
+                            TrayBalloonCommitFn commit, void *userdata, unsigned attempts) {
+    if (!g_tray.host_hwnd || !title || !body || !body[0] || batch.count == 0 ||
+        batch.count > MAX_DEVICES || TrayHasPendingBalloon()) return false;
+
+    /* 先建立独立副本和待展示状态，Shell 可能在 NIM_MODIFY 内同步派发任意回调。 */
+    PendingBalloon pending = {};
+    wcsncpy(pending.title_storage, title, 63);
+    pending.title_storage[63] = L'\0';
+    wcsncpy(pending.body, body, 255);
+    pending.body[255] = L'\0';
+    pending.title = pending.title_storage;
+    pending.batch = batch;
+    pending.device_id[0] = '\0';
+    snprintf(pending.device_id, sizeof(pending.device_id), "%s", batch.ids[0]);
+    pending.attempts = attempts ? attempts : 1u;
+    pending.commit = commit;
+    pending.commit_userdata = userdata;
+
+    /* 优先使用可见设备图标，让点击气球定位到对应设备；任务栏-only 则回退到隐藏载体。 */
+    int slot_idx = -1;
+    for (size_t i = 0; i < MAX_DEVICES; ++i) {
+        if (g_tray.slots[i].active && strcmp(g_tray.slots[i].device_id, pending.device_id) == 0) {
+            slot_idx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        for (size_t i = 0; i < MAX_DEVICES; ++i) {
+            if (g_tray.slots[i].active) {
+                slot_idx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    pending.tray_uid = slot_idx >= 0 ? g_tray.slots[slot_idx].uid : kNotificationUid;
+    pending.request_id = ++g_balloon_request_id;
+    pending.active = true;
+    g_requesting_balloon = true;
+    g_pending_balloon = pending;
+    g_pending_balloon.title = g_pending_balloon.title_storage;
+
+    bool accepted = false;
+    if (slot_idx >= 0) accepted = NotifyIcon(g_tray.slots[slot_idx], pending.title, pending.body);
+    /* 只要已发出 NIM_MODIFY，之后的同步或异步回调都必须按新状态处理。 */
+    g_requesting_balloon = false;
+    if (!accepted && g_pending_balloon.request_id == pending.request_id) {
+        /* 可见图标在发送前失效时同样回退到隐藏载体，避免吞掉告警。 */
+        if (EnsureNotificationSlot()) {
+            /* 回退载体已改变，同步点击必须重新延迟到最终载体。 */
+            g_requesting_balloon = true;
+            g_pending_balloon.tray_uid = kNotificationUid;
+            accepted = NotifyIcon(g_notification_slot, pending.title, pending.body);
+            g_requesting_balloon = false;
+            if (!accepted) {
+                RemoveNotificationSlot();
+                g_requesting_balloon = true;
+                accepted = EnsureNotificationSlot() && NotifyIcon(g_notification_slot, pending.title, pending.body);
+                g_requesting_balloon = false;
+            }
+        }
+    }
+    if (!accepted || g_pending_balloon.request_id != pending.request_id || !g_pending_balloon.active) {
+        /* 回调可能已提交展示或点击；失败时只清理仍属于本次请求的状态。 */
+        if (g_pending_balloon.request_id == pending.request_id && g_pending_balloon.active) {
+            UINT uid = g_pending_balloon.tray_uid;
+            TrayCancelPendingBalloon();
+            ClearBalloonForUid(uid);
+        }
+        return false;
+    }
+
+    if (g_pending_balloon.hidden) {
+        /* 同步隐藏来自免打扰或系统抑制；延迟重试，不能在 Shell 调用栈内递归请求。 */
+        if (!SetTimer(g_tray.host_hwnd, kHostNotificationTimer, 30000u, NotificationRetryProc)) {
+            TrayCancelPendingBalloon();
+            return false;
+        }
+        return true;
+    }
+    if (!SetTimer(g_tray.host_hwnd, kHostNotificationTimer, 60000u, NotificationWatchdogProc)) {
+        UINT uid = g_pending_balloon.tray_uid;
+        TrayCancelPendingBalloon();
+        ClearBalloonForUid(uid);
+        return false;
+    }
+    return true;
+}
+
+void TrayOnBalloonEvent(UINT tray_uid, UINT event) {
+    if (!g_pending_balloon.active || g_pending_balloon.tray_uid != tray_uid) return;
+    if (event == NIN_BALLOONSHOW) {
+        /* 只有真实展示回调才能锁存；Shell 的 TRUE 返回值不能作为展示凭据。
+         * 展示期间继续保留设备身份，供用户点击定位，直到隐藏或超时。 */
+        if (!g_pending_balloon.shown) {
+            g_pending_balloon.shown = true;
+            if (g_pending_balloon.commit) g_pending_balloon.commit(g_pending_balloon.batch, g_pending_balloon.commit_userdata);
+        }
+        CancelNotificationTimer();
+        if (g_tray.host_hwnd) {
+            SetTimer(g_tray.host_hwnd, kHostNotificationTimer, 60000u, NotificationWatchdogProc);
+        }
+        return;
+    }
+    if (event == NIN_BALLOONTIMEOUT || event == NIN_BALLOONUSERCLICK) {
+        /* 这些事件同样证明气球曾展示；兼容没有 SHOW 回调的 Shell 实现。 */
+        if (!g_pending_balloon.shown) {
+            g_pending_balloon.shown = true;
+            if (g_pending_balloon.commit) g_pending_balloon.commit(g_pending_balloon.batch, g_pending_balloon.commit_userdata);
+        }
+        if (event == NIN_BALLOONTIMEOUT) TrayCancelPendingBalloon();
+        return;
+    }
+    if (event != NIN_BALLOONHIDE) return;
+    CancelNotificationTimer();
+    if (g_pending_balloon.shown) {
+        TrayCancelPendingBalloon();
+        return;
+    }
+    /* 从未展示就隐藏通常来自免打扰或系统抑制；保留后续重试，不能锁存。 */
+    g_pending_balloon.hidden = true;
 }
 
 } /* namespace octans_ui */

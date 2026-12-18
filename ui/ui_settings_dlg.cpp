@@ -45,13 +45,14 @@ enum SettingsHit : int {
     SET_HIT_RADIUS,
     SET_HIT_TRANSPARENCY,
     SET_HIT_LANGUAGE,
+    SET_HIT_FONT,
     SET_HIT_AGENT,
     SET_HIT_DIAGNOSTICS,
     SET_HIT_FEEDBACK
 };
 
 static constexpr StrId SettingsRows[] = {
-    STR_SETTINGS_LANGUAGE, STR_AGENT_TITLE, STR_SETTINGS_DIAGNOSTICS, STR_SETTINGS_FEEDBACK
+    STR_SETTINGS_LANGUAGE, STR_CUSTOM_FONT, STR_AGENT_TITLE, STR_SETTINGS_DIAGNOSTICS, STR_SETTINGS_FEEDBACK
 };
 static constexpr int RowCount = SET_HIT_FEEDBACK - SET_HIT_LANGUAGE + 1;
 static_assert(ARRAYSIZE(SettingsRows) == RowCount);
@@ -510,8 +511,8 @@ static void RenderDropdownToDC(DropdownPopupState &d, HDC target_dc) {
 
                 if (d.fmt_item) {
                     b->SetColor(it.selected ? accent : pal.text_primary);
-                    rt->DrawText(it.label, static_cast<UINT32>(wcslen(it.label)), d.fmt_item.Get(),
-                                 MakeRect(r.left + 10.0f, r.top, right_limit, r.bottom), b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    DrawNumericLabel(d.dwrite.Get(), rt, it.label, d.fmt_item.Get(),
+                                     MakeRect(r.left + 10.0f, r.top, right_limit, r.bottom), b.Get());
                 }
 
                 if (it.selected) {
@@ -882,6 +883,151 @@ static void ShowLanguageDropdown(SettingsState &s) {
     if (choice >= 0) ActionSetLanguage(static_cast<UiLanguage>(choice));
     if (outside) DismissSettings(s);
     else RepaintSettings(s);
+}
+
+enum { FONT_LIST = 301, FONT_MONO, FONT_PREVIEW };
+
+struct FontDialog {
+    SettingsState &settings;
+    FontPrefs prefs;
+    ComPtr<IDWriteFontCollection> collection;
+};
+
+static bool FamilyName(IDWriteFontCollection *collection, UINT32 index, const wchar_t *locale,
+                       wchar_t (&name)[128]) {
+    ComPtr<IDWriteFontFamily> family;
+    ComPtr<IDWriteLocalizedStrings> names;
+    if (FAILED(collection->GetFontFamily(index, family.Put())) ||
+        FAILED(family->GetFamilyNames(names.Put()))) return false;
+    UINT32 entry = 0;
+    BOOL exists = FALSE;
+    if (FAILED(names->FindLocaleName(locale, &entry, &exists)) || !exists) entry = 0;
+    return SUCCEEDED(names->GetString(entry, name, ARRAYSIZE(name))) && name[0] && name[0] != L'@';
+}
+
+static void PopulateFontList(FontDialog &dialog, HWND combo) {
+    wchar_t locale[LOCALE_NAME_MAX_LENGTH] = {};
+    GetUserDefaultLocaleName(locale, ARRAYSIZE(locale));
+    auto *collection = dialog.collection.Get();
+    UINT32 selected = 0;
+    BOOL found = FALSE;
+    if (dialog.prefs.family[0])
+        collection->FindFamilyName(dialog.prefs.family, &selected, &found);
+    for (UINT32 index = 0; index < collection->GetFontFamilyCount(); ++index) {
+        wchar_t label[128] = {};
+        if (!FamilyName(collection, index, locale, label)) continue;
+        LRESULT row = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        if (row >= 0) SendMessageW(combo, CB_SETITEMDATA, row, index);
+    }
+    SendMessageW(combo, CB_INSERTSTRING, 0, reinterpret_cast<LPARAM>(Tr(STR_FONT_DEFAULT)));
+    int current = 0;
+    const int count = static_cast<int>(SendMessageW(combo, CB_GETCOUNT, 0, 0));
+    for (int row = 1; found && row < count; ++row) {
+        if (SendMessageW(combo, CB_GETITEMDATA, row, 0) == selected) current = row;
+    }
+    SendMessageW(combo, CB_SETCURSEL, current, 0);
+}
+
+static void DrawFontPreview(FontDialog &dialog, const DRAWITEMSTRUCT &item) {
+    auto &settings = dialog.settings;
+    if (!EnsureSettingsResources(settings)) return;
+    auto *target = settings.rt.Get();
+    if (FAILED(target->BindDC(item.hDC, &item.rcItem))) return;
+    auto *factory = settings.dwrite.Get();
+    const auto &palette = GetThemePalette(settings.theme_blend > .5f);
+    ComPtr<IDWriteTextFormat> label, digits;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (!CreateOctansTextFormat(factory, DWRITE_FONT_WEIGHT_REGULAR, 14.f, DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_FONT_STRETCH_NORMAL, true, label, dialog.prefs.family) ||
+        !CreateOctansTextFormat(factory, DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.f, DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_FONT_STRETCH_NORMAL, false, digits, DigitFamily(dialog.prefs)) ||
+        FAILED(target->CreateSolidColorBrush(palette.text_primary, brush.Put()))) return;
+    const auto size = target->GetSize();
+    target->BeginDraw();
+    target->Clear(settings.theme_blend > .5f ? HexColor(0x202024) : HexColor(0xFFFFFF));
+    wchar_t text[96] = {};
+    _snwprintf(text, ARRAYSIZE(text) - 1, L"Octans  ·  %ls", Tr(STR_CUSTOM_FONT));
+    target->DrawText(text, static_cast<UINT32>(wcslen(text)), label.Get(),
+                     MakeRect(6, 2, size.width - 6, size.height * .45f), brush.Get());
+    DrawBatteryText(factory, target, L"11%   88%   100%", digits.Get(),
+                    MakeRect(6, size.height * .42f, size.width - 6, size.height - 4), brush.Get());
+    if (target->EndDraw() == D2DERR_RECREATE_TARGET) settings.rt.Reset();
+}
+
+static INT_PTR CALLBACK FontDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto *dialog = reinterpret_cast<FontDialog *>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (msg == WM_INITDIALOG) {
+        dialog = reinterpret_cast<FontDialog *>(lp);
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+        SetWindowTextW(hwnd, Tr(STR_CUSTOM_FONT));
+        auto control = [&](const wchar_t *type, const wchar_t *text, int id, DWORD style,
+                           int left, int top, int width, int height) {
+            RECT rect = {left, top, left + width, top + height};
+            MapDialogRect(hwnd, &rect);
+            HWND child = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style,
+                rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+            SendMessageW(child, WM_SETFONT, SendMessageW(hwnd, WM_GETFONT, 0, 0), FALSE);
+            return child;
+        };
+        control(L"STATIC", Tr(STR_FONT_FAMILY), -1, SS_LEFT, 12, 10, 210, 12);
+        HWND combo = control(L"COMBOBOX", L"", FONT_LIST, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL |
+                             WS_TABSTOP, 12, 24, 216, 152);
+        PopulateFontList(*dialog, combo);
+        control(L"BUTTON", Tr(STR_FONT_MONO_DIGITS), FONT_MONO, BS_AUTOCHECKBOX | WS_TABSTOP, 12, 48, 216, 14);
+        CheckDlgButton(hwnd, FONT_MONO, dialog->prefs.mono_digits ? BST_CHECKED : BST_UNCHECKED);
+        control(L"STATIC", L"", FONT_PREVIEW, SS_OWNERDRAW, 12, 70, 216, 50);
+        control(L"BUTTON", Tr(STR_BTN_SAVE), IDOK, BS_DEFPUSHBUTTON | WS_TABSTOP, 104, 130, 60, 17);
+        control(L"BUTTON", Tr(STR_BTN_CANCEL), IDCANCEL, BS_PUSHBUTTON | WS_TABSTOP, 168, 130, 60, 17);
+        SendMessageW(hwnd, DM_SETDEFID, IDOK, 0);
+        SetFocus(combo);
+        return FALSE;
+    }
+    if (!dialog) return FALSE;
+    if (msg == WM_DRAWITEM && wp == FONT_PREVIEW) {
+        DrawFontPreview(*dialog, *reinterpret_cast<DRAWITEMSTRUCT *>(lp));
+        return TRUE;
+    }
+    if (msg != WM_COMMAND) return FALSE;
+    if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+        EndDialog(hwnd, LOWORD(wp));
+        return TRUE;
+    }
+    if (LOWORD(wp) == FONT_LIST && HIWORD(wp) == CBN_SELCHANGE) {
+        HWND combo = GetDlgItem(hwnd, FONT_LIST);
+        LRESULT row = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        dialog->prefs.family[0] = L'\0';
+        if (row > 0) {
+            UINT32 index = static_cast<UINT32>(SendMessageW(combo, CB_GETITEMDATA, row, 0));
+            if (!FamilyName(dialog->collection.Get(), index, L"en-US", dialog->prefs.family))
+                dialog->prefs.family[0] = L'\0';
+        }
+    } else if (LOWORD(wp) == FONT_MONO && HIWORD(wp) == BN_CLICKED) {
+        dialog->prefs.mono_digits = IsDlgButtonChecked(hwnd, FONT_MONO) == BST_CHECKED;
+    } else return FALSE;
+    InvalidateRect(GetDlgItem(hwnd, FONT_PREVIEW), nullptr, FALSE);
+    return TRUE;
+}
+
+static void ShowFontSettings(SettingsState &settings) {
+    FontDialog dialog{settings, GetState().fonts, {}};
+    if (!EnsureSettingsResources(settings) ||
+        FAILED(settings.dwrite->GetSystemFontCollection(dialog.collection.Put(), TRUE))) return;
+    struct alignas(DWORD) {
+        DLGTEMPLATE header;
+        WORD menu, window_class, title, point_size;
+        wchar_t typeface[16];
+    } form = {{WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT,
+               0, 0, 0, 0, 240, 158}, 0, 0, 0, 9, L"Segoe UI"};
+    settings.dropdown_open = true;
+    INT_PTR result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &form.header, settings.hwnd,
+                                             FontDialogProc, reinterpret_cast<LPARAM>(&dialog));
+    settings.dropdown_open = false;
+    if (result == IDOK) {
+        ActionSetFonts(dialog.prefs);
+        settings.dwrite.Reset();
+    }
+    RepaintSettings(settings);
 }
 
 static void ShowTaskbarMonitorDropdown(SettingsState &s) {
@@ -1369,7 +1515,7 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                         rt->FillRoundedRectangle(MakeRoundedRect(r, 5, 5), b.Get());
                     }
                     b->SetColor(available ? pal.text_primary : pal.text_muted);
-                    rt->DrawText(text, static_cast<UINT32>(wcslen(text)), s.fmt_pill.Get(), r, b.Get());
+                    DrawNumericLabel(s.dwrite.Get(), rt, text, s.fmt_pill.Get(), r, b.Get());
                 };
                 wchar_t value[8] = {};
                 _snwprintf(value, 7, L"%d%%", pct);
@@ -1407,8 +1553,8 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                 rt->DrawText(title, static_cast<UINT32>(wcslen(title)), s.fmt_item.Get(),
                              MakeRect(r.left + 10.0f, dd_title_t, r.right - 28.0f, dd_title_t + 19.0f), b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 b->SetColor(pal.text_muted);
-                rt->DrawText(value, static_cast<UINT32>(wcslen(value)), s.fmt_sub.Get(),
-                             MakeRect(r.left + 10.0f, dd_val_t, r.right - 28.0f, dd_val_t + 18.0f), b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                DrawNumericLabel(s.dwrite.Get(), rt, value, s.fmt_sub.Get(),
+                                 MakeRect(r.left + 10.0f, dd_val_t, r.right - 28.0f, dd_val_t + 18.0f), b.Get());
                 float arrow_x = r.right - 16.0f;
                 float arrow_y = (r.top + r.bottom) * 0.5f;
                 float dir = is_open ? -1.0f : 1.0f;
@@ -1504,8 +1650,8 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                     b->SetColor(HexColor(0xFFFFFF, 1.0f));
                     rt->DrawEllipse(MakeEllipse(thumb, cy, radius, radius), b.Get(), 1.25f);
                     b->SetColor(pal.text_primary);
-                    rt->DrawText(text, static_cast<UINT32>(wcslen(text)), s.fmt_sub.Get(),
-                                 MakeRect(right + 10, r.top, r.right, r.bottom), b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    DrawNumericLabel(s.dwrite.Get(), rt, text, s.fmt_sub.Get(),
+                                     MakeRect(right + 10, r.top, r.right, r.bottom), b.Get());
                     rt->PopAxisAlignedClip();
                 };
                 wchar_t text[12] = {};
@@ -1579,6 +1725,12 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                         rt->DrawEllipse(MakeEllipse(cx, cy, 6.5f, 6.5f), b.Get(), 1.25f);
                         rt->DrawEllipse(MakeEllipse(cx, cy, 2.8f, 6.5f), b.Get(), 1.1f);
                         line(cx-6, cy, cx+6, cy);
+                    } else if (entry == SET_HIT_FONT) {
+                        line(cx-6, cy-5, cx+5, cy-5);
+                        line(cx-6, cy-5, cx-6, cy-2);
+                        line(cx+5, cy-5, cx+5, cy-2);
+                        line(cx-.5f, cy-5, cx-.5f, cy+6);
+                        line(cx-3, cy+6, cx+2, cy+6);
                     } else if (entry == SET_HIT_AGENT) {
                         DrawAgentGlyph(rt, b.Get(), s.round_stroke.Get(), cx, cy);
                     } else if (entry == SET_HIT_DIAGNOSTICS) {
@@ -2157,6 +2309,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     ToggleCapsuleOption(*s, hz);
                 } else if (hz == SET_HIT_LANGUAGE) {
                     ShowLanguageDropdown(*s);
+                } else if (hz == SET_HIT_FONT) {
+                    ShowFontSettings(*s);
                 } else if (hz >= SET_HIT_AGENT && hz <= SET_HIT_FEEDBACK) {
                     OpenSettingsPage(*s, hz);
                 }
@@ -2283,6 +2437,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
                 if (s->focused_hit == SET_HIT_LANGUAGE) {
                     ShowLanguageDropdown(*s);
+                    return 0;
+                }
+                if (s->focused_hit == SET_HIT_FONT) {
+                    ShowFontSettings(*s);
                     return 0;
                 }
                 if (s->focused_hit == SET_HIT_TASKBAR_MONITOR && s->prefs.display_mode != DISPLAY_MODE_TRAY_ONLY) {

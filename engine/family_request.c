@@ -362,12 +362,20 @@ int octans_proto_parse_compx_link(const uint8_t *buf, size_t len, int *out_onlin
 int octans_proto_parse_scyrox_card(const uint8_t *buf, size_t len, octans_proto_reading_t *out) {
     if (!buf || !out || len != 64 || buf[0] != 8 || buf[1] != 0x2E ||
         buf[63] != octans_crc_sum_range(buf, 0, 62) || buf[6] > 1) return 0;
-    if (!buf[6]) {
+    uint16_t expected = octans_scyrox_mouse_pid(out->vid, out->pid);
+    int wired = expected && expected == out->pid;
+    if (!wired && !buf[6]) {
         out->asleep = 1;
         out->power_state = OCTANS_PWR_SLEEPING;
         return 1;
     }
     if (!buf[4] || buf[4] > 100 || buf[5] > 1) return 0;
+    if (out->vid == 0x395Au) {
+        uint16_t mouse_vid = (uint16_t)(buf[12] | (buf[13] << 8));
+        uint16_t mouse_pid = (uint16_t)(buf[14] | (buf[15] << 8));
+        int known_v12m = out->pid == 0x000Au && mouse_pid == 0x0007u;
+        if (!expected || mouse_vid != out->vid || (!known_v12m && mouse_pid != expected)) return 0;
+    }
     out->valid = 1;
     out->link_online = 1;
     out->battery_percent = (int8_t)buf[4];
@@ -1259,13 +1267,19 @@ static int rapoo_push_length(uint16_t pid, size_t len) {
     return len >= 9u && len <= 128u;
 }
 
+static int rapoo_requires_model_report(uint16_t pid) {
+    return pid != 0x145Bu && pid != 0x465Bu && pid != 0x1B11u &&
+           pid != 0x1B0Fu && pid != 0x4B0Fu && pid != 0x1B13u && pid != 0x4B13u;
+}
+
 int octans_parse_rapoo_v2_push(const uint8_t *buf, size_t len, octans_proto_reading_t *out) {
-    if (!buf || !out || !rapoo_push_length(out->pid, len) ||
-        buf[0] != 7u || !octans_rapoo_v2_push(out->vid, out->pid)) return 0;
+    if (!buf || !out || len < 9u || buf[0] != 7u) return 0;
+    uint16_t wired = octans_rapoo_v2_wired_pid(out->vid, out->pid);
+    if (!wired || !rapoo_push_length(out->pid, len)) return 0;
+    if (rapoo_requires_model_report(out->pid) &&
+        (len != 19u || buf[1] == 0xB0u || (buf[13] | (buf[14] << 8)) != wired)) return 0;
     if (!octans_proto_parse_rapoo(buf, len, VAR_RAPOO_MOUSE_R7, out)) return 0;
-    uint16_t model = octans_rapoo_air_max_model(out->vid, out->pid);
-    out->conn = (out->pid == 0x465Bu || (model && out->pid != model))
-                ? OCTANS_CONN_WIRED : OCTANS_CONN_DONGLE_24G;
+    out->conn = out->pid == wired ? OCTANS_CONN_WIRED : OCTANS_CONN_DONGLE_24G;
     return 1;
 }
 
@@ -5024,7 +5038,7 @@ static const uint8_t *vgn_ldms_payload(const uint8_t *buf, size_t len, const oct
     if (out->vid == 0x391Du && out->pid == 0x1A29u) {
         if (len != 64u || buf[0] != 0xA1u) return NULL;
         ++buf;
-    } else if (buf[0] == 0xA0u || buf[0] == 0xA1u) {
+    } else if (buf[0] == 0xA0u) {
         if (len < 4u) return NULL;
         ++buf;
     }
@@ -6233,7 +6247,6 @@ int octans_proto_parse_indep(const uint8_t *buf,
 /* ---- Live interface matcher & runner ---- */
 
 int octans_proto_skip_generic(uint16_t vid, uint16_t pid) {
-    if (vid == 0x395Au) return pid == 4u || pid == 10u || pid == 14u;
     if (vid == 0x373Bu && pid == 0x1303u) return 1;
     if (vid == 0x373Eu && (pid == 0x0085u || pid == 0x0086u)) return 1;
     if (octans_rapoo_v2_push(vid, pid)) return 1;
@@ -6243,8 +6256,8 @@ int octans_proto_skip_generic(uint16_t vid, uint16_t pid) {
     if (vid == 0x36F9u && pid == 0xF016u) return 1;
     /* A83 Air has a separate firmware interface. Never run mouse discovery on it. */
     if (vid == 0x24AEu && (pid == 0x1914u || pid == 0x1460u || pid == 0x4660u)) return 1;
-    if (vid == 0x395Au) return pid == 4u || pid == 10u || pid == 14u;
-    if (vid == 0x373Bu && (pid == 0x1303u || pid == 0x124Fu)) return 1;
+    if (vid == 0x395Au) return octans_scyrox_mouse_pid(vid, pid) != 0;
+    if (vid == 0x373Bu && (pid == 0x1303u || pid == 0x124Fu || pid == 0x132Au)) return 1;
     if (vid == 0x373Eu) return pid == 0x0085u || pid == 0x0086u;
     if (vid == 0x0B05u && pid == 0x1B84u) return 1;
     if (vid == 0x5253u && pid == 0x1140u) return 1;
@@ -6624,13 +6637,17 @@ int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *
          info->input_len != 17u || info->output_len != 17u)) return 0;
     if (octans_rapoo_v2_push(info->vid, info->pid) &&
         (e->variant != VAR_RAPOO_MOUSE_R7 || info->is_bluetooth || info->is_system_exclusive ||
-         info->usage_page != 0xFF00u || info->usage != 2u || !rapoo_push_length(info->pid, info->input_len))) return 0;
+         info->usage_page != 0xFF00u || info->usage != 2u || !rapoo_push_length(info->pid, info->input_len) ||
+         (rapoo_requires_model_report(info->pid) &&
+          (info->input_len != 19u || info->output_len != 19u || info->feature_len)))) return 0;
     if (e->variant == VAR_SCYROX_CARD || e->variant == VAR_ATK_COMPX_8K ||
         e->variant == VAR_INDEP_VGN_KC2 || (e->variant == VAR_INDEP_VGN_LDMS && pid == 0x1A29u)) {
         uint16_t size = e->variant == VAR_ATK_COMPX_8K ? 17u : 64u;
         if (info->is_bluetooth || info->is_system_exclusive || info->feature_len ||
             info->input_len != size || info->output_len != size) return 0;
     }
+    if (e->variant == VAR_ATK_COMPX_8K && (e->flags & PROTO_F_WIRED) &&
+        _wcsicmp(info->product, L"ATK F1 V3 PIKACHU Edition")) return 0;
     if (e->variant == VAR_SINO_OYREIN_PONG_ZERO &&
         (info->is_bluetooth || info->is_system_exclusive || info->usage != 0u ||
          info->input_len || info->output_len || info->feature_len != 65u)) return 0;
@@ -7179,7 +7196,8 @@ static void init_reading_from_entry(const proto_entry_t *e,
             : (info->is_bluetooth ? OCTANS_CONN_BLUETOOTH : e->conn);
     if (e->variant == VAR_INDEP_MCHOSE_HID4D && info->pid == 0x4038u && is_mchose_k5(info))
         r->conn = OCTANS_CONN_WIRED;
-    r->merge_by_stable_id = (e->variant == VAR_INDEP_EWEADN_S9 || e->variant == VAR_ATK_COMPX_8K) &&
+    r->merge_by_stable_id = (e->variant == VAR_INDEP_EWEADN_S9 ||
+                            (e->variant == VAR_ATK_COMPX_8K && !(e->flags & PROTO_F_WIRED))) &&
                             info->group_key[0];
     /* Receiver-online inference: plugging the charging cable (or powering off) makes
      * 4131:830A MI_03 disappear while only the 4131:8008 R20 receiver stays online.
@@ -9148,8 +9166,10 @@ static int run_feature_or_output_live(const proto_entry_t *e,
         req[63] = octans_crc_sum_range(req, 0, 62);
         ok = hid_query_out_parse(&dev, req, 64, 4, 180, 64, octans_proto_parse_scyrox_card, out);
     } else if (e->variant == VAR_ATK_COMPX_8K && dev.output_len == 17u) {
-        octans_proto_build_compx(3, req);
-        ok = hid_query_tx_ctx(&dev, 2, req, 17, 3, 220, -17, parse_atk_link, NULL, out);
+        if (!(e->flags & PROTO_F_WIRED)) {
+            octans_proto_build_compx(3, req);
+            ok = hid_query_tx_ctx(&dev, 2, req, 17, 3, 220, -17, parse_atk_link, NULL, out);
+        }
         if (!ok || !out->asleep) {
             octans_proto_build_compx(4, req);
             ok = hid_query_out_parse(&dev, req, 17, 4, 350, -17, octans_proto_parse_atk_compx_battery, out);

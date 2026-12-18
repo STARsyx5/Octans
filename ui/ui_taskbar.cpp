@@ -180,6 +180,7 @@ static constexpr bool CheckTravel() {
 static_assert(CheckTravel());
 
 struct TaskbarWidget {
+    unsigned font_revision = 0;
     HWND window = nullptr;
     HWND tip_window = nullptr;
     HWND tracked_bar = nullptr;
@@ -748,10 +749,10 @@ static bool EnsureRenderResources(TaskbarWidget &widget, bool tooltip = false) {
     }
     if (!widget.dwrite && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
         reinterpret_cast<IUnknown **>(widget.dwrite.Put())))) return false;
-    if (regular && !widget.text && !CreateOctansTextFormat(widget.dwrite.Get(), DWRITE_FONT_WEIGHT_REGULAR, 12.0f,
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_STRETCH_NORMAL, false, widget.text)) return false;
-    if (bold && !widget.bold && !CreateOctansTextFormat(widget.dwrite.Get(), DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.f,
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_STRETCH_NORMAL, false, widget.bold)) return false;
+    if ((regular || tooltip) && !widget.text &&
+        !CreateOctansDigitFormat(widget.dwrite.Get(), DWRITE_FONT_WEIGHT_REGULAR, 12.f, widget.text)) return false;
+    if ((bold || tooltip) && !widget.bold &&
+        !CreateOctansDigitFormat(widget.dwrite.Get(), DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.f, widget.bold)) return false;
     if (tooltip && !widget.tip_fmt) {
         if (CreateOctansTextFormat(widget.dwrite.Get(), DWRITE_FONT_WEIGHT_REGULAR, 11.8f,
                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_FONT_STRETCH_NORMAL, false, widget.tip_fmt)) {
@@ -817,6 +818,7 @@ static void ShowCapsuleTooltip(TaskbarWidget &widget, int idx) {
     if (FAILED(widget.dwrite->CreateTextLayout(tip_txt, len, widget.tip_fmt.Get(), 260.0f, 180.0f, layout.Put()))) {
         return;
     }
+    ApplyDigitFont(layout.Get(), tip_txt);
     DWRITE_TEXT_METRICS tm = {};
     if (FAILED(layout->GetMetrics(&tm))) return;
 
@@ -1257,7 +1259,8 @@ static bool DrawWidget(TaskbarWidget &widget, const RECT &bounds, int icon_px,
                 }
                 D2D1_RECT_F text_bounds = vertical ? MakeRect(x, y + 20 + offset, x + width, y + height - 1)
                     : MakeRect(x + (item.icon ? 25.0f + offset : 0.0f), y, x + width - 4, y + height);
-                target->DrawText(value, length, format, text_bounds, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                DrawBatteryText(widget.dwrite.Get(), target.Get(), value,
+                                item.prefs.capsule_bold ? widget.bold.Get() : widget.text.Get(), text_bounds, brush.Get());
             }
         }
         if (SUCCEEDED(target->EndDraw())) {
@@ -2138,6 +2141,14 @@ static bool SyncWidget(TaskbarWidget &widget, const wchar_t *display,
     const UiState &st = GetState();
     bool changed = count != widget.count || dark != widget.dark || wcscmp(display, widget.display) != 0;
     bool tip_changed = false;
+    if (widget.font_revision != st.font_revision) {
+        widget.font_revision = st.font_revision;
+        widget.text.Reset();
+        widget.bold.Reset();
+        widget.tip_fmt.Reset();
+        for (size_t index = 0; index < widget.count; ++index) widget.items[index].rendered_px = 0;
+        changed = tip_changed = true;
+    }
     wcsncpy(widget.display, display, CCHDEVICENAME - 1);
     widget.display[CCHDEVICENAME - 1] = L'\0';
     if (!widget.window) {

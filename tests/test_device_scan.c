@@ -75,17 +75,21 @@ int __wrap_octans_proto_query_iface_ex(const proto_entry_t *p, const octans_hid_
     return 1;
 }
 
-size_t __wrap_octans_misiom_poll_all(const octans_merge_state_t *s, octans_proto_reading_t *r, size_t n) {
-    (void)s; (void)r; (void)n; return 0;
+size_t __wrap_octans_misiom_poll_all(const octans_merge_state_t *s, octans_proto_reading_t *r, size_t n,
+                                    octans_select_fn selected, void *ctx) {
+    (void)s; (void)r; (void)n; (void)selected; (void)ctx; return 0;
 }
-size_t __wrap_octans_airpods_poll(octans_proto_reading_t *r, size_t n, uint64_t now) {
-    (void)r; (void)n; (void)now; return 0;
+size_t __wrap_octans_airpods_poll_selected(octans_proto_reading_t *r, size_t n, uint64_t now,
+                                           octans_select_fn selected, void *ctx) {
+    (void)r; (void)n; (void)now; (void)selected; (void)ctx; return 0;
 }
-size_t __wrap_octans_xinput_enumerate_except(octans_xinput_battery_t *r, size_t n, unsigned skip) {
-    (void)r; (void)n; (void)skip; return 0;
+size_t __wrap_octans_xinput_enumerate_except_selected(octans_xinput_battery_t *r, size_t n, unsigned skip,
+                                                      octans_select_fn selected, void *ctx) {
+    (void)r; (void)n; (void)skip; (void)selected; (void)ctx; return 0;
 }
-size_t __wrap_octans_bt_enumerate(octans_bt_battery_t *out, size_t n) {
-    (void)out; (void)n;
+size_t __wrap_octans_bt_enumerate_selected(octans_bt_battery_t *out, size_t n,
+                                           octans_select_fn selected, void *ctx) {
+    (void)out; (void)n; (void)selected; (void)ctx;
     record('T');
     if (paused) SetEvent(stop);
     if (invalidate) octans_engine_invalidate_scan(invalidate);
@@ -93,8 +97,10 @@ size_t __wrap_octans_bt_enumerate(octans_bt_battery_t *out, size_t n) {
 }
 size_t __wrap_octans_broad_scan_unknowns(const octans_hid_info_t *h, size_t n, int *hit,
                                         octans_broad_cache_t *cache, octans_broad_pending_t *path, int debug,
-                                        octans_proto_reading_t *out, size_t cap) {
+                                        octans_proto_reading_t *out, size_t cap,
+                                        int (*cancelled)(void *ctx), void *ctx) {
     (void)h; (void)n; (void)hit; (void)cache; (void)path; (void)debug; (void)out; (void)cap;
+    (void)cancelled; (void)ctx;
     record('D');
     return 0;
 }
@@ -477,10 +483,12 @@ static void test_auto(const wchar_t *dir) {
 
 int main(void) {
     wchar_t tmp[MAX_PATH], root[MAX_PATH], dir[MAX_PATH], ini[MAX_PATH];
-    DWORD len = GetTempPathW(MAX_PATH, tmp);
-    if (!len || len > MAX_PATH-64 || !GetTempFileNameW(tmp, L"oct", 0, root) ||
-        !DeleteFileW(root) || !CreateDirectoryW(root, NULL) ||
-        !SetEnvironmentVariableW(L"APPDATA", root)) return 2;
+    /* 隔离配置放在当前工作目录，避免系统临时目录策略阻止测试启动。 */
+    DWORD len = GetCurrentDirectoryW(MAX_PATH, tmp);
+    if (!len || len > MAX_PATH-64) return 2;
+    swprintf(root, MAX_PATH, L"%ls\\octans-scan-%lu-%lu.tmp", tmp,
+             (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    if (!CreateDirectoryW(root, NULL) || !SetEnvironmentVariableW(L"APPDATA", root)) return 2;
     swprintf(dir, MAX_PATH, L"%ls\\Octans", root);
     swprintf(ini, MAX_PATH, L"%ls\\config.ini", dir);
     stop = CreateEventW(NULL, TRUE, FALSE, NULL);

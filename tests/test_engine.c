@@ -1521,7 +1521,7 @@ static void test_merge_json_and_abi(void) {
     char jbuf[1024];
     int jlen = octans_engine_format_json(eng, jbuf, sizeof(jbuf));
     ASSERT_TRUE(jlen > 0);
-    ASSERT_TRUE(strstr(jbuf, "\"api_version\":3") != NULL);
+    ASSERT_TRUE(strstr(jbuf, "\"api_version\":4") != NULL);
     octans_backend_ops_t ops;
     memset(&ops, 0, sizeof(ops));
     octans_engine_bind_ui(eng, &ops);
@@ -1529,7 +1529,7 @@ static void test_merge_json_and_abi(void) {
     ASSERT_TRUE(ops.request_quit != NULL);
     octans_engine_destroy(eng);
 
-    ASSERT_EQ_INT(3, OCTANS_UI_API_VERSION);
+    ASSERT_EQ_INT(4, OCTANS_UI_API_VERSION);
     ASSERT_TRUE(sizeof(octans_device_view_t) > 100);
 }
 
@@ -9004,8 +9004,10 @@ static void test_oyrein_pong_zero(void) {
     reply[6] = 0x83;
     ASSERT_TRUE(!octans_proto_parse_oyrein(reply, 8, &reading));
     reply[8] = 0;
+    reply[3] = 0;
     reading.conn = OCTANS_CONN_WIRED;
     ASSERT_TRUE(!octans_proto_parse_oyrein(reply, 65, &reading));
+    reply[3] = 2;
     reading.conn = OCTANS_CONN_DONGLE_24G;
     ASSERT_TRUE(octans_proto_parse_oyrein(reply, 65, &reading));
     ASSERT_TRUE(reading.offline && !reading.valid && reading.battery_percent < 0);
@@ -9081,14 +9083,61 @@ static void test_atk_scyrox_receivers(void) {
     ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
     info.vid = 0x395A;
     info.usage_page = 0xFF00;
+    info.usage = 2;
     info.interface_num = 2;
     info.input_len = info.output_len = 64;
-    const uint16_t receivers[] = {4, 10, 14};
-    for (size_t index = 0; index < 3; ++index) {
-        info.pid = receivers[index];
+    const struct {
+        uint16_t receiver, mouse;
+        const char *name;
+    } receivers[] = {
+        {4, 3, "Scyrox V12L"}, {6, 5, "Scyrox V12M"}, {8, 7, "Scyrox V12L Ultra"},
+        {10, 9, "Scyrox V12M Ultra"}, {10, 7, "Scyrox V12M Ultra"},
+        {12, 11, "Scyrox V6S"}, {14, 13, "Scyrox V8s"},
+        {16, 15, "Scyrox V10"}, {18, 17, "Scyrox LX08"}
+    };
+    for (size_t index = 0; index < sizeof(receivers) / sizeof(receivers[0]); ++index) {
+        info.pid = receivers[index].receiver;
         ASSERT_EQ_INT(VAR_SCYROX_CARD, first_matching_variant_two_pass(&info));
         ASSERT_TRUE(octans_proto_skip_generic_iface(&info));
+        const proto_entry_t *entry = octans_proto_preferred_mouse(&info);
+        ASSERT_TRUE(entry && !strcmp(entry->name, receivers[index].name));
+        if (!entry) continue;
+        octans_proto_init_reading_from_entry(entry, &info, &reading);
+        uint8_t sample[64] = {8, 0x2E, 0, 0, 90, 0, 1, [12] = 0x5A, 0x39, (uint8_t)receivers[index].mouse};
+        sample[63] = octans_crc_sum_range(sample, 0, 62);
+        ASSERT_TRUE(octans_proto_parse_scyrox_card(sample, sizeof(sample), &reading));
+        ASSERT_EQ_INT(90, reading.battery_percent);
+        ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, reading.power_state);
+        if (info.pid == 12) {
+            char key[64];
+            octans_merge_key(&reading, key, sizeof(key));
+            ASSERT_TRUE(!strcmp(key, "dev:395a:scyroxv6s"));
+        }
+        octans_proto_init_reading_from_entry(entry, &info, &reading);
+        sample[14] = info.pid == 12 ? 13 : 11;
+        sample[63] = octans_crc_sum_range(sample, 0, 62);
+        ASSERT_TRUE(!octans_proto_parse_scyrox_card(sample, sizeof(sample), &reading));
+        sample[14] = (uint8_t)receivers[index].mouse;
+        sample[13] = 0;
+        sample[63] = octans_crc_sum_range(sample, 0, 62);
+        ASSERT_TRUE(!octans_proto_parse_scyrox_card(sample, sizeof(sample), &reading));
+        ASSERT_TRUE(!reading.valid && reading.battery_percent == -1);
+        sample[6] = 0;
+        sample[63] = octans_crc_sum_range(sample, 0, 62);
+        ASSERT_TRUE(octans_proto_parse_scyrox_card(sample, sizeof(sample), &reading));
+        ASSERT_TRUE(reading.asleep && !reading.valid && reading.battery_percent == -1);
     }
+    info.pid = 0x0014;
+    ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+    info.pid = 0x0013;
+    ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+    info.pid = 0x000C;
+    info.interface_num = 1;
+    ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+    info.interface_num = 2;
+    info.feature_len = 64;
+    ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+    info.feature_len = 0;
     info.input_len = 63;
     ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
     uint8_t card[64] = {8, 0x2E};
@@ -9108,6 +9157,174 @@ static void test_atk_scyrox_receivers(void) {
     card[4] = 101;
     card[63] = octans_crc_sum_range(card, 0, 62);
     ASSERT_TRUE(!octans_proto_parse_scyrox_card(card, 64, &reading));
+}
+
+static void test_atk_f1_v3_wired(void) {
+    octans_hid_info_t info = {
+        .vid = 0x373B, .pid = 0x132A, .interface_num = 1, .usage_page = 0xFF02, .usage = 2,
+        .input_len = 17, .output_len = 17, .product = L"ATK F1 V3 PIKACHU Edition", .group_key = "wired"
+    };
+    const proto_entry_t *entry = octans_proto_preferred_mouse(&info);
+    ASSERT_TRUE(entry && entry->variant == VAR_ATK_COMPX_8K && (entry->flags & PROTO_F_WIRED));
+    if (!entry) return;
+    ASSERT_TRUE(octans_proto_skip_generic_iface(&info));
+    octans_proto_reading_t reading;
+    octans_proto_init_reading_from_entry(entry, &info, &reading);
+    ASSERT_EQ_INT(OCTANS_CONN_WIRED, reading.conn);
+    char key[64];
+    octans_merge_key(&reading, key, sizeof(key));
+    ASSERT_TRUE(!strcmp(key, "dev:373b:atkf1v3pikachuedition"));
+    info.usage_page = 0xFF04;
+    ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+    info.usage_page = 0xFF02;
+    info.output_len = 49;
+    ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+    info.output_len = 17;
+    wcscpy(info.product, L"Wireless mouse 8k dongle-M");
+    ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+}
+
+static void test_scyrox_wired(void) {
+    const uint16_t wired_pids[] = {3, 5, 7, 9, 11, 13, 15, 17};
+    for (size_t index = 0; index < sizeof(wired_pids) / sizeof(wired_pids[0]); ++index) {
+        octans_hid_info_t info = {
+            .vid = 0x395A, .pid = wired_pids[index], .interface_num = 2, .usage_page = 0xFF00,
+            .usage = 2, .input_len = 64, .output_len = 64, .group_key = "usb"
+        };
+        const proto_entry_t *entry = octans_proto_preferred_mouse(&info);
+        ASSERT_TRUE(entry && entry->variant == VAR_SCYROX_CARD && (entry->flags & PROTO_F_WIRED));
+        if (!entry) continue;
+        ASSERT_TRUE(octans_proto_skip_generic_iface(&info));
+        octans_proto_reading_t usb, radio;
+        octans_proto_init_reading_from_entry(entry, &info, &usb);
+        ASSERT_EQ_INT(OCTANS_CONN_WIRED, usb.conn);
+        info.interface_num = 1;
+        ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+        info.interface_num = 2;
+        info.output_len = 63;
+        ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+        info.output_len = 64;
+        info.is_bluetooth = 1;
+        ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+        info.is_bluetooth = 0;
+        uint8_t card[64] = {8, 0x2E, [63] = 0x36};
+        ASSERT_TRUE(!octans_proto_parse_scyrox_card(card, sizeof(card), &usb));
+        card[4] = 90;
+        card[5] = card[6] = 1;
+        card[12] = 0x5A;
+        card[13] = 0x39;
+        card[14] = (uint8_t)(info.pid + 1);
+        card[63] = octans_crc_sum_range(card, 0, 62);
+        ASSERT_TRUE(!octans_proto_parse_scyrox_card(card, sizeof(card), &usb));
+        ASSERT_TRUE(!usb.valid && !usb.asleep && usb.battery_percent == -1);
+        card[14] = (uint8_t)info.pid;
+        card[63] = octans_crc_sum_range(card, 0, 62);
+        ASSERT_TRUE(octans_proto_parse_scyrox_card(card, sizeof(card), &usb));
+        ASSERT_TRUE(usb.valid && !usb.asleep && usb.link_online);
+        ASSERT_EQ_INT(90, usb.battery_percent);
+        ASSERT_EQ_INT(OCTANS_PWR_CHARGING, usb.power_state);
+        card[6] = 0;
+        card[63] = octans_crc_sum_range(card, 0, 62);
+        octans_proto_init_reading_from_entry(entry, &info, &usb);
+        ASSERT_TRUE(octans_proto_parse_scyrox_card(card, sizeof(card), &usb));
+        ASSERT_TRUE(usb.valid && !usb.asleep && usb.power_state == OCTANS_PWR_CHARGING);
+        ++info.pid;
+        strcpy(info.group_key, "radio");
+        entry = octans_proto_preferred_mouse(&info);
+        ASSERT_TRUE(entry && entry->conn == OCTANS_CONN_DONGLE_24G);
+        if (!entry) continue;
+        octans_proto_init_reading_from_entry(entry, &info, &radio);
+        ASSERT_TRUE(octans_proto_parse_scyrox_card(card, sizeof(card), &radio));
+        ASSERT_TRUE(radio.asleep && !radio.valid);
+        char usb_id[64], radio_id[64];
+        octans_merge_key(&usb, usb_id, sizeof(usb_id));
+        octans_merge_key(&radio, radio_id, sizeof(radio_id));
+        ASSERT_TRUE(!strcmp(usb_id, radio_id));
+        if (usb.pid == 11) ASSERT_TRUE(!strcmp(usb_id, "dev:395a:scyroxv6s"));
+        octans_merge_state_t state = {0};
+        octans_device_view_t views[2];
+        octans_proto_reading_t pair[] = {usb, radio};
+        octans_merge_apply(&state, pair, 2, 1000);
+        ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+        ASSERT_EQ_INT(OCTANS_CONN_WIRED, views[0].conn);
+        ASSERT_EQ_INT(OCTANS_PWR_CHARGING, views[0].power_state);
+        octans_merge_apply_partial(&state, &radio, 1100);
+        ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+        ASSERT_EQ_INT(OCTANS_CONN_WIRED, views[0].conn);
+        ASSERT_EQ_INT(OCTANS_PWR_CHARGING, views[0].power_state);
+        ASSERT_EQ_INT(90, views[0].battery_percent);
+        octans_merge_apply(&state, &radio, 1, 1200);
+        ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+        ASSERT_EQ_INT(OCTANS_PWR_SLEEPING, views[0].power_state);
+        card[4] = 85;
+        card[5] = 0;
+        card[6] = 1;
+        card[63] = octans_crc_sum_range(card, 0, 62);
+        octans_proto_init_reading_from_entry(entry, &info, &radio);
+        ASSERT_TRUE(octans_proto_parse_scyrox_card(card, sizeof(card), &radio));
+        pair[0] = radio;
+        pair[1] = usb;
+        octans_merge_apply(&state, pair, 2, 2000);
+        ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+        ASSERT_EQ_INT(OCTANS_CONN_WIRED, views[0].conn);
+        ASSERT_EQ_INT(90, views[0].battery_percent);
+        octans_merge_apply(&state, &radio, 1, 3000);
+        ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+        ASSERT_TRUE(!strcmp(views[0].id, usb_id));
+        ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, views[0].conn);
+        ASSERT_EQ_INT(85, views[0].battery_percent);
+    }
+}
+
+static void test_scyrox_receiver_sleep_isolation(void) {
+    octans_hid_info_t info = {
+        .vid = 0x395A, .pid = 12, .interface_num = 2, .usage_page = 0xFF00,
+        .usage = 2, .input_len = 64, .output_len = 64, .group_key = "receiver-a"
+    };
+    const proto_entry_t *entry = octans_proto_preferred_mouse(&info);
+    ASSERT_TRUE(entry && entry->variant == VAR_SCYROX_CARD);
+    if (!entry) return;
+    octans_proto_reading_t online, asleep, other;
+    uint8_t card[64] = {8, 0x2E, [4] = 100, [6] = 1, [7] = 21, [9] = 21,
+                        [12] = 0x5A, [13] = 0x39, [14] = 11};
+    card[63] = octans_crc_sum_range(card, 0, 62);
+    octans_proto_init_reading_from_entry(entry, &info, &online);
+    ASSERT_TRUE(octans_proto_parse_scyrox_card(card, sizeof(card), &online));
+    strcpy(online.poll_group, info.group_key);
+    memset(card + 4, 0, 59);
+    card[63] = octans_crc_sum_range(card, 0, 62);
+    octans_proto_init_reading_from_entry(entry, &info, &asleep);
+    ASSERT_TRUE(octans_proto_parse_scyrox_card(card, sizeof(card), &asleep));
+    strcpy(info.group_key, "receiver-b");
+    octans_proto_init_reading_from_entry(entry, &info, &other);
+    ASSERT_TRUE(octans_proto_parse_scyrox_card(card, sizeof(card), &other));
+    strcpy(other.poll_group, info.group_key);
+    octans_merge_state_t state = {0};
+    octans_device_view_t views[2];
+    octans_merge_apply_partial(&state, &online, 1000);
+    octans_merge_apply_partial(&state, &other, 1100);
+    ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, views[0].power_state);
+    ASSERT_EQ_INT(100, views[0].battery_percent);
+    ASSERT_EQ_INT(1000, views[0].updated_ms);
+    ASSERT_TRUE(!strcmp(state.slots[0].poll_group[0], "receiver-a"));
+    ASSERT_TRUE(!strcmp(state.slots[0].input_group, "receiver-a"));
+    for (int order = 0; order < 2; ++order) {
+        octans_proto_reading_t batch[2];
+        batch[order] = online;
+        batch[1 - order] = other;
+        octans_merge_apply(&state, batch, 2, 2000 + order);
+        ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+        ASSERT_TRUE(!strcmp(views[0].id, "dev:395a:scyroxv6s"));
+        ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, views[0].power_state);
+        ASSERT_TRUE(!strcmp(state.slots[0].poll_group[0], "receiver-a"));
+    }
+    octans_merge_apply_partial(&state, &asleep, 3000);
+    ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+    ASSERT_EQ_INT(OCTANS_PWR_SLEEPING, views[0].power_state);
+    octans_merge_apply_partial(&state, &online, 4000);
+    ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, views[0].power_state);
 }
 
 static void test_vgn_rapoo_active_interfaces(void) {
@@ -9161,8 +9378,8 @@ static void test_vgn_rapoo_active_interfaces(void) {
     info.usage = 2;
     const proto_entry_t *falcon = octans_proto_preferred_mouse(&info);
     ASSERT_TRUE(falcon && falcon->variant == VAR_INDEP_VGN_LDMS);
+    octans_proto_init_reading_from_entry(falcon, &info, &reading);
     const uint8_t falcon_status[64] = {0xA1, 0x50};
-    octans_reading_init(&reading);
     ASSERT_TRUE(!octans_proto_parse_vgn_ldms(falcon_status, sizeof(falcon_status), &reading));
     ASSERT_TRUE(!reading.valid && reading.battery_percent < 0);
     uint8_t ldms[64] = {0xA1, 2, 0x25, 0x5C};
@@ -9238,6 +9455,7 @@ static void test_mouse_history(void) {
     octans_merge_apply(&merge, &cached, 1, 363000);
     ASSERT_TRUE(merge.slots[0].view.updated_ms == 2000 && merge.slots[0].last_valid_ms == 2000);
     ASSERT_TRUE(merge.slots[0].view.cached_at_s == 100001);
+    ASSERT_EQ_INT(1, merge.slots[0].view.cached_reading);
     octans_proto_reading_t recent = live;
     recent.battery_percent = 79;
     ASSERT_TRUE(octans_mouse_history_save(path, &recent, 100754));
@@ -9303,6 +9521,74 @@ static void test_mouse_history(void) {
     octans_proto_init_reading_from_entry(octans_proto_preferred_mouse(&info), &info, &radio);
     ASSERT_TRUE(!strcmp(wired.stable_id, radio.stable_id));
     octans_merge_init(&merge);
+    octans_proto_reading_t pending = radio;
+    ASSERT_TRUE(!octans_mouse_prepare_pending(path, &merge, NULL, &pending, 8000, 101004));
+    ASSERT_TRUE(!octans_mouse_prepare_pending(path, &merge, "other", &pending, 8000, 101004));
+    ASSERT_TRUE(!pending.valid && pending.battery_percent < 0);
+    pending.asleep = 1;
+    ASSERT_TRUE(!octans_mouse_prepare_pending(path, &merge, "receiver", &pending, 8000, 101004));
+    pending.asleep = 0;
+    pending.offline = 1;
+    ASSERT_TRUE(!octans_mouse_prepare_pending(path, &merge, "receiver", &pending, 8000, 101004));
+    pending = radio;
+    ASSERT_TRUE(octans_mouse_prepare_pending(NULL, &merge, "receiver", &pending, 8000, 101004));
+    ASSERT_TRUE(pending.valid && pending.link_online && pending.battery_percent < 0 && !pending.cached_at_s);
+    octans_merge_apply_partial(&merge, &pending, 8000);
+    ASSERT_TRUE(merge.slots[0].in_use && !merge.slots[0].view.updated_ms);
+    ASSERT_TRUE(!octans_mouse_history_save(path, &pending, 101004));
+    pending = radio;
+    ASSERT_TRUE(octans_mouse_prepare_pending(path, &merge, "receiver", &pending, 9000, 101005));
+    ASSERT_TRUE(pending.cached_reading && pending.cached_at_s == 101001 && pending.battery_percent == 100);
+    ASSERT_TRUE(!strcmp(pending.input_group, pending.poll_group));
+    octans_merge_apply_partial(&merge, &pending, 9000);
+    ASSERT_TRUE(merge.slots[0].last_seen_ms == 9000 && merge.slots[0].view.updated_ms == 5000);
+    ASSERT_TRUE(!octans_mouse_history_save(path, &pending, 101005));
+    octans_proto_reading_t fresh = radio;
+    const uint8_t packet[19] = {7, 0x40, 1, 0x40, 6, 0x40, 6, 1, 87};
+    ASSERT_TRUE(octans_parse_rapoo_v2_push(packet, sizeof(packet), &fresh));
+    ASSERT_TRUE(!octans_mouse_prepare_pending(path, &merge, "receiver", &fresh, 9500, 101006));
+    octans_merge_apply(&merge, &fresh, 1, 9500);
+    ASSERT_EQ_INT(87, merge.slots[0].view.battery_percent);
+    ASSERT_TRUE(!merge.slots[0].view.cached_at_s && merge.slots[0].view.updated_ms == 9500);
+    ASSERT_EQ_INT(0, merge.slots[0].view.cached_reading);
+    pending = radio;
+    ASSERT_TRUE(octans_mouse_prepare_pending(path, &merge, "receiver", &pending, 16500, 101013));
+    ASSERT_TRUE(pending.cached_reading && !pending.cached_at_s && pending.cached_tick_ms == 9500);
+    ASSERT_EQ_INT(87, pending.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, pending.power_state);
+    octans_merge_apply_partial(&merge, &pending, 16500);
+    ASSERT_TRUE(merge.slots[0].view.updated_ms == 9500 && merge.slots[0].last_seen_ms == 16500);
+    ASSERT_TRUE(!octans_mouse_history_save(path, &pending, 101013));
+    pending = radio;
+    ASSERT_TRUE(octans_mouse_prepare_pending(path, &merge, "receiver", &pending, 69500, 101066));
+    ASSERT_TRUE(pending.cached_at_s == 101006 && pending.cached_tick_ms == 9500);
+    ASSERT_EQ_INT(OCTANS_PWR_UNKNOWN, pending.power_state);
+    octans_proto_reading_t next_report = fresh;
+    next_report.battery_percent = 86;
+    octans_merge_apply_partial(&merge, &next_report, 70000);
+    ASSERT_TRUE(octans_mouse_history_save(path, &next_report, 101077));
+    next_report = radio;
+    ASSERT_TRUE(octans_mouse_history_restore(path, &merge, &next_report, 77000, 101078));
+    ASSERT_EQ_INT(101077, next_report.cached_at_s);
+    ASSERT_EQ_INT(76000, next_report.cached_tick_ms);
+    octans_merge_apply(&merge, &next_report, 1, 95000);
+    ASSERT_EQ_INT(86, merge.slots[0].view.battery_percent);
+    /* 持久化只保留秒级时间戳；恢复样本保留历史标记，但不得刷新采样时刻。 */
+    ASSERT_EQ_INT(101077, merge.slots[0].view.cached_at_s);
+    ASSERT_TRUE(merge.slots[0].view.updated_ms == 76000 && merge.slots[0].last_valid_ms == 76000);
+    ASSERT_EQ_INT(1, merge.slots[0].view.cached_reading);
+    next_report = fresh;
+    next_report.battery_percent = 86;
+    octans_merge_apply_partial(&merge, &next_report, 76000);
+    next_report.cached_reading = 1;
+    octans_merge_apply(&merge, &next_report, 1, 95000);
+    ASSERT_EQ_INT(86, merge.slots[0].view.battery_percent);
+    ASSERT_TRUE(!merge.slots[0].view.cached_at_s && merge.slots[0].view.updated_ms == 76000);
+    ASSERT_TRUE(merge.slots[0].last_valid_ms == 76000);
+    ASSERT_EQ_INT(1, merge.slots[0].view.cached_reading);
+    /* 恢复初始历史夹具，避免上一轮 101077 秒的样本污染重启恢复断言。 */
+    ASSERT_TRUE(octans_mouse_history_save(path, &wired, 101001));
+    octans_merge_init(&merge);
     ASSERT_TRUE(octans_mouse_history_restore(path, &merge, &radio, 8000, 101004));
     ASSERT_EQ_INT(100, radio.battery_percent);
     ASSERT_TRUE(radio.cached_tick_ms == 5000 && radio.cached_at_s == 101001);
@@ -9317,7 +9603,8 @@ static void test_mouse_history(void) {
         pair[1 - order] = radio;
         octans_merge_apply(&merge, pair, 2, 10000);
         ASSERT_EQ_INT(1, octans_merge_export(&merge, NULL, 0));
-        ASSERT_EQ_INT(OCTANS_CONN_WIRED, merge.slots[0].view.conn);
+        /* USB 充电与 2.4G 接收器同时在线时合并为一张卡，保留无线连接和充电状态。 */
+        ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, merge.slots[0].view.conn);
         ASSERT_EQ_INT(100, merge.slots[0].view.battery_percent);
         ASSERT_EQ_INT(OCTANS_PWR_CHARGING, merge.slots[0].view.power_state);
     }
@@ -9406,6 +9693,63 @@ static void test_hid_lock_wait_cancel(void) {
     CloseHandle(stop);
     CloseHandle(wake);
     CloseHandle(mutex);
+}
+
+static void test_rapoo_model_reports(void) {
+    const struct {
+        uint16_t receiver, wired;
+        const char *name;
+    } models[] = {
+        {0x1464, 0x4664, "Rapoo VT3S V2"}, {0x1452, 0x4652, "Rapoo VT6 MAX"},
+        {0x1B0C, 0x4B0C, "Rapoo VT3 Air MAX V2"}, {0x1B0D, 0x4B0D, "Rapoo VT3S Air MAX V2"},
+        {0x1B10, 0x4B10, "Rapoo VT9 Air MAX V2"}, {0x1B11, 0x4B11, "Rapoo VT9S Air MAX V2"},
+        {0x1B12, 0x4B12, "Rapoo VT2 Air MAX V2"}, {0x1B14, 0x4B14, "Rapoo VT4 Air MAX V2"},
+        {0x1B15, 0x4B15, "Rapoo VT8 Air MAX V2"}
+    };
+    octans_hid_info_t info = {
+        .vid = 0x24AE, .interface_num = 1, .usage_page = 0xFF00, .usage = 2,
+        .input_len = 19, .output_len = 19, .product = L"Rapoo Gaming Device"
+    };
+    char keys[sizeof(models) / sizeof(models[0])][64] = {0};
+    for (size_t index = 0; index < sizeof(models) / sizeof(models[0]); ++index) {
+        for (int wired = 0; wired <= 1; ++wired) {
+            info.pid = wired ? models[index].wired : models[index].receiver;
+            const proto_entry_t *entry = octans_proto_preferred_mouse(&info);
+            ASSERT_TRUE(entry && !strcmp(entry->name, models[index].name));
+            if (!entry) continue;
+            ASSERT_TRUE(entry->tx == TX_LISTEN && (entry->flags & PROTO_F_PASSIVE_ONLY));
+            ASSERT_TRUE(octans_proto_skip_generic_iface(&info));
+            octans_proto_reading_t reading;
+            octans_proto_init_reading_from_entry(entry, &info, &reading);
+            uint8_t report[19] = {7, 0x40, 1, 0x40, 6, 0x40, 6, 1, 76};
+            report[13] = (uint8_t)models[index].wired;
+            report[14] = (uint8_t)(models[index].wired >> 8);
+            if (info.pid != 0x1B11) {
+                ASSERT_TRUE(!octans_parse_rapoo_v2_push(report, 9, &reading));
+                report[13] ^= 1;
+                ASSERT_TRUE(!octans_parse_rapoo_v2_push(report, 19, &reading));
+                ASSERT_TRUE(!reading.valid && reading.battery_percent == -1);
+                report[13] ^= 1;
+                info.output_len = 0;
+                ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+                info.output_len = 19;
+            }
+            ASSERT_TRUE(octans_parse_rapoo_v2_push(report, 19, &reading));
+            ASSERT_EQ_INT(76, reading.battery_percent);
+            ASSERT_EQ_INT(wired ? OCTANS_CONN_WIRED : OCTANS_CONN_DONGLE_24G, reading.conn);
+            char key[64];
+            octans_merge_key(&reading, key, sizeof(key));
+            if (wired) ASSERT_TRUE(!strcmp(keys[index], key));
+            else strcpy(keys[index], key);
+            for (size_t prior = 0; prior < index; ++prior) ASSERT_TRUE(strcmp(keys[prior], key) != 0);
+            info.usage = 14;
+            ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+            info.usage = 2;
+        }
+    }
+    info.pid = 0x1B16;
+    ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+    ASSERT_TRUE(!octans_rapoo_v2_push(info.vid, info.pid));
 }
 
 static void test_rapoo_air_max_receivers(void) {
@@ -9738,6 +10082,25 @@ static void test_poll_cache_and_instance_identity_regressions(void) {
     ASSERT_TRUE(!strcmp(id, reading.stable_id));
     octans_hidpp_set_slot_identity(&reading, 1u, 1);
     ASSERT_TRUE(!strcmp(reading.stable_id, "hidpp10:046d:c52b:slot2"));
+
+    /* 活动跟随只能复用同一物理组、同一稳定实例已确认的鼠标类型。 */
+    octans_merge_state_t kind_merge;
+    octans_merge_init(&kind_merge);
+    reading.valid = 1;
+    reading.kind = OCTANS_DEV_MOUSE;
+    reading.conn = OCTANS_CONN_DONGLE_24G;
+    reading.power_state = OCTANS_PWR_DISCHARGING;
+    reading.battery_percent = 77;
+    strcpy(reading.input_group, "hidpp-test-group");
+    octans_merge_apply_partial(&kind_merge, &reading, 5000u);
+    ASSERT_EQ_INT(OCTANS_DEV_MOUSE, octans_merge_cached_kind(
+        &kind_merge, "hidpp10:046d:c52b:slot2", "hidpp-test-group"));
+    ASSERT_EQ_INT(OCTANS_DEV_UNKNOWN, octans_merge_cached_kind(
+        &kind_merge, "hidpp10:046d:c52b:slot2", "other-group"));
+    ASSERT_EQ_INT(OCTANS_DEV_UNKNOWN, octans_merge_cached_kind(
+        &kind_merge, "hidpp10:046d:c52b:slot1", "hidpp-test-group"));
+    ASSERT_EQ_INT(OCTANS_DEV_UNKNOWN, octans_merge_cached_kind(NULL, "", NULL));
+
     octans_reading_init(&reading);
     reading.vid = OCTANS_LOGITECH_VID;
     reading.pid = 0xC52Bu;
@@ -13810,7 +14173,7 @@ static void test_isolated_receivers(void) {
     ASSERT_TRUE(!octans_proto_parse_vgn_kc2_battery(battery, 64, &reading));
 }
 
-static void test_oyrein_pong_zero(void) {
+static void test_oyrein_pong_zero_connection_validation(void) {
     octans_hid_info_t info = {0};
     info.vid = 0x373Eu;
     info.pid = 0x0086u;
@@ -13910,7 +14273,7 @@ static void test_oyrein_pong_zero(void) {
     ASSERT_TRUE(!octans_proto_parse_oyrein(sleeping, 65, &reading));
 }
 
-static void test_atk_scyrox_receivers(void) {
+static void test_atk_scyrox_receivers_strict_validation(void) {
     octans_hid_info_t info = {.vid = 0x373B, .interface_num = 1};
     octans_proto_reading_t reading;
     info.pid = 0x1303;
@@ -13952,6 +14315,7 @@ static void test_atk_scyrox_receivers(void) {
     ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
     info.vid = 0x395A;
     info.usage_page = 0xFF00;
+    info.usage = 2;
     info.interface_num = 2;
     info.input_len = info.output_len = 64;
     const uint16_t receivers[] = {4, 10, 14};
@@ -14335,10 +14699,14 @@ int main(void) {
     test_razer_and_sinowealth();
     test_oyrein_pong_zero();
     test_atk_scyrox_receivers();
+    test_atk_f1_v3_wired();
+    test_scyrox_wired();
+    test_scyrox_receiver_sleep_isolation();
     test_k5_active_interface();
     test_vgn_rapoo_active_interfaces();
     test_mouse_history();
     test_hid_lock_wait_cancel();
+    test_rapoo_model_reports();
     test_rapoo_air_max_receivers();
     test_input_follow_and_idle();
     test_tray_last_mouse();
@@ -14441,8 +14809,8 @@ int main(void) {
     test_xiberia_f016();
     test_darmoshark_ff30();
     test_rainy75_bus_merge();
-    test_oyrein_pong_zero();
-    test_atk_scyrox_receivers();
+    test_oyrein_pong_zero_connection_validation();
+    test_atk_scyrox_receivers_strict_validation();
     test_falcon_3_receiver();
     test_vxe_r1_wireless_wired_and_merge();
 

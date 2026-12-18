@@ -53,9 +53,18 @@ typedef struct octans_proto_reading {
 
 static inline uint16_t octans_rapoo_air_max_model(uint16_t vid, uint16_t pid) {
     if (vid != 0x24AEu) return 0;
-    if (pid == 0x1B13u || pid == 0x4B13u) return 0x1B13u;
-    if (pid == 0x1B0Fu || pid == 0x4B0Fu) return 0x1B0Fu;
-    return 0;
+    switch (pid) {
+        case 0x1B0C: case 0x4B0C: return 0x1B0C;
+        case 0x1B0D: case 0x4B0D: return 0x1B0D;
+        case 0x1B0F: case 0x4B0F: return 0x1B0F;
+        case 0x1B10: case 0x4B10: return 0x1B10;
+        case 0x1B11: case 0x4B11: return 0x1B11;
+        case 0x1B12: case 0x4B12: return 0x1B12;
+        case 0x1B13: case 0x4B13: return 0x1B13;
+        case 0x1B14: case 0x4B14: return 0x1B14;
+        case 0x1B15: case 0x4B15: return 0x1B15;
+        default: return 0;
+    }
 }
 
 /** XOR bytes[start..end] inclusive (e.g. Razer90 bytes[2..87]). */

@@ -494,6 +494,11 @@ static const wchar_t * const kStrings[STR_COUNT][UI_LANG_COUNT] = {
     { L"重测失败，已保留上次报告", L"重測失敗，已保留上次報告", L"Retry failed. Prior report kept.", L"再診断に失敗。前回の記録を保持", L"재검사 실패. 이전 기록 유지", L"Ошибка. Прошлый отчёт сохранён." },
     { L"已保留之前的报告，请继续诊断当前设备。", L"已保留先前的報告，請繼續診斷目前裝置。", L"Reports kept. Retry the current device.", L"前の結果を保持しました。診断を再開できます。", L"이전 결과가 저장됐습니다. 현재 기기를 다시 검사하세요.", L"Отчёты сохранены. Повторите проверку." },
     { L"设备诊断", L"裝置診斷", L"Device diagnostics", L"機器診断", L"기기 진단", L"Диагностика устройств" },
+    { L"等待上报", L"等待回報", L"Awaiting report", L"受信待ち", L"수신 대기", L"Ждём данные" },
+    { L"自定义字体", L"自訂字型", L"Custom font", L"フォント設定", L"글꼴 설정", L"Настройка шрифта" },
+    { L"默认字体", L"預設字型", L"Default font", L"既定のフォント", L"기본 글꼴", L"Шрифт по умолчанию" },
+    { L"数字用等宽字体", L"數字使用等寬字型", L"Use a monospaced font for numbers", L"数字を等幅フォントで表示", L"숫자에 고정폭 글꼴 사용", L"Моноширинные цифры" },
+    { L"界面字体", L"介面字型", L"Interface font", L"表示フォント", L"화면 글꼴", L"Шрифт интерфейса" },
 };
 
 const wchar_t *Tr(StrId id) {

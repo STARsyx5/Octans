@@ -496,9 +496,21 @@ int octans_proto_parse_leadjoy_xeno(const uint8_t *buf, size_t len, octans_proto
 int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *info);
 const proto_entry_t *octans_proto_preferred_mouse(const octans_hid_info_t *info);
 
+static inline uint16_t octans_rapoo_v2_wired_pid(uint16_t vid, uint16_t pid) {
+    if (vid != 0x24AEu) return 0;
+    switch (pid) {
+        case 0x1452: case 0x4652: return 0x4652;
+        case 0x145B: case 0x465B: return 0x465B;
+        case 0x1464: case 0x4664: return 0x4664;
+        default: {
+            uint16_t model = octans_rapoo_air_max_model(vid, pid);
+            return model ? (uint16_t)(model + 0x3000u) : 0;
+        }
+    }
+}
+
 static inline int octans_rapoo_v2_push(uint16_t vid, uint16_t pid) {
-    return vid == 0x24AEu && (pid == 0x145Bu || pid == 0x465Bu || pid == 0x1B11u ||
-                              octans_rapoo_air_max_model(vid, pid));
+    return octans_rapoo_v2_wired_pid(vid, pid) != 0;
 }
 
 int octans_parse_rapoo_v2_push(const uint8_t *buf, size_t len, octans_proto_reading_t *out);

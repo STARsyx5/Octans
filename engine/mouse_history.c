@@ -1,4 +1,5 @@
 #include "mouse_history.h"
+#include "octans_input.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -53,11 +54,33 @@ int octans_mouse_history_restore(const wchar_t *path, const octans_merge_state_t
     wchar_t key[32];
     if (!now_s || reading->battery_percent >= 0 || !history_key(reading, key)) return 0;
     int retained = octans_merge_retain_mouse(merge, reading, now_ms, UINT64_MAX);
+    int recent_live = retained && !reading->cached_at_s && octans_rapoo_air_max_model(reading->vid, reading->pid) &&
+                      now_ms - reading->cached_tick_ms < OCTANS_MOUSE_IDLE_MS;
     if (retained && !reading->cached_at_s) {
         uint64_t age = (now_ms - reading->cached_tick_ms) / 1000u;
         if (age < now_s) reading->cached_at_s = now_s - (uint32_t)age;
     }
-    if (!restore_newer_sample(path, key, reading, now_ms, now_s) && !retained) return 0;
+    if (!restore_newer_sample(path, key, reading, now_ms, now_s)) {
+        if (!retained) return 0;
+        if (recent_live) {
+            reading->cached_at_s = 0;
+            return 1;
+        }
+    }
     reading->power_state = OCTANS_PWR_UNKNOWN;
+    return 1;
+}
+
+int octans_mouse_prepare_pending(const wchar_t *path, const octans_merge_state_t *merge,
+                                 const char *active_group, octans_proto_reading_t *reading,
+                                 uint64_t now_ms, uint32_t now_s) {
+    if (!active_group || !*active_group || strcmp(active_group, reading->input_group) ||
+        !octans_rapoo_air_max_model(reading->vid, reading->pid) ||
+        reading->kind != OCTANS_DEV_MOUSE || reading->valid || reading->asleep || reading->offline ||
+        reading->power_state == OCTANS_PWR_SLEEPING || reading->power_state == OCTANS_PWR_OFFLINE) return 0;
+    octans_mouse_history_restore(path, merge, reading, now_ms, now_s);
+    reading->valid = 1;
+    reading->link_online = 1;
+    memcpy(reading->poll_group, reading->input_group, sizeof(reading->poll_group));
     return 1;
 }
