@@ -49,6 +49,7 @@ static constexpr UINT WM_APP_TASKBAR_PROBE_DONE    = WM_APP + 18;
 static constexpr UINT WM_APP_DIAG_READY            = WM_APP + 19;
 static constexpr UINT WM_APP_SETTINGS_CONTENT     = WM_APP + 20;
 static constexpr UINT WM_APP_DISMISS_FOR_PANEL    = WM_APP + 21;
+static constexpr UINT WM_APP_DEFERRED_BALLOON_CLICK = WM_APP + 22;
 
 enum BatteryDisplayMode : uint8_t {
     DISPLAY_MODE_TRAY_ONLY    = 0, /* System tray only (default) */

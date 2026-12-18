@@ -173,6 +173,11 @@ if ($LASTEXITCODE -ne 0) { throw "字体测试编译失败" }
 & .\build\test_fonts.exe
 if ($LASTEXITCODE -ne 0) { throw "字体测试失败" }
 
+& clang++ @uiFlags -nostdlib++ tests\test_balloon_click.cpp -o build\test_balloon_click.exe
+if ($LASTEXITCODE -ne 0) { throw "通知点击身份测试编译失败" }
+& .\build\test_balloon_click.exe
+if ($LASTEXITCODE -ne 0) { throw "通知点击身份测试失败" }
+
 $uiObjs = @()
 foreach ($src in $uiSources) {
     $name = [System.IO.Path]::GetFileNameWithoutExtension($src)

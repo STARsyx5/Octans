@@ -2,6 +2,7 @@
 #define OCTANS_UI_TRAY_H
 
 #include "ui_internal.h"
+#include "ui_balloon_click.h"
 
 namespace octans_ui {
 
@@ -54,9 +55,13 @@ bool TrayShowWarningBalloon(const TrayNotificationBatch &batch, const wchar_t *t
                             TrayBalloonCommitFn commit, void *userdata, unsigned attempts = 1);
 bool TrayHasPendingBalloon();
 void TrayCancelPendingBalloon();
-bool TrayGetPendingBalloonDeviceId(UINT tray_uid, char *out, size_t out_cap);
+bool TrayGetPendingBalloonClick(UINT tray_uid, TrayDeferredBalloonClick *out);
 bool TrayIsBalloonRequestInProgress();
-void TrayDeferBalloonClick(UINT tray_uid);
+
+/* 同步点击先冻结身份；随后的隐藏或新请求不得改写已排队点击的目标。 */
+void TrayDeferBalloonClick(const TrayDeferredBalloonClick &click);
+bool TrayConsumeDeferredBalloonClick(TrayDeferredBalloonClick *out);
+void TrayFinishBalloonClick(const TrayDeferredBalloonClick &click);
 void TrayOnBalloonEvent(UINT tray_uid, UINT event);
 
 } /* namespace octans_ui */

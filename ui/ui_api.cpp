@@ -2057,6 +2057,45 @@ static void SelectBatteryIcon(int x, int y, UINT uid, const char *device_id) {
     MaybeAutoRefreshEmptyPanelOnShow(visible);
 }
 
+static void OpenBalloonTarget(UINT tray_uid, const TrayDeferredBalloonClick &click, bool was_visible) {
+    if (TrayIsNotificationUid(tray_uid)) {
+        int idx = -1;
+        if (click.device_id[0]) {
+            /* 快照身份优先；即使设备列表已变化，也不能误打开另一台低电量设备。 */
+            for (size_t i = 0; i < g_state.device_count; ++i) {
+                if (strcmp(g_state.devices[i].id, click.device_id) == 0) {
+                    idx = static_cast<int>(i);
+                    break;
+                }
+            }
+        } else {
+            idx = SelectFallbackTrayDeviceIndex(g_state.devices, g_state.device_count);
+        }
+        const char *device_id = click.device_id[0] ? click.device_id : (idx >= 0 ? g_state.devices[idx].id : nullptr);
+        POINT anchor = {};
+        if (!TrayGetTaskbarAnchorPoint(&anchor)) GetCursorPos(&anchor);
+        PanelShow(anchor.x, anchor.y, false, 0, device_id);
+    } else {
+        const int slot_idx = TrayFindDeviceIndexForUid(tray_uid);
+        UINT target_uid = tray_uid;
+        if (click.device_id[0] &&
+            (slot_idx < 0 || strcmp(g_state.devices[slot_idx].id, click.device_id) != 0)) {
+            /* 通知发送后槽位可能已被活动设备跟随替换；用快照身份保持目标正确，
+             * 同时避免继续锚定到另一台设备的可见图标。 */
+            target_uid = 0;
+        }
+        const char *device_id = target_uid == 0 ? click.device_id : nullptr;
+        POINT anchor = {};
+        if (target_uid != 0) {
+            anchor = TrayGetAnchorPoint(target_uid);
+        } else if (!TrayGetTaskbarAnchorPoint(&anchor)) {
+            GetCursorPos(&anchor);
+        }
+        PanelShow(anchor.x, anchor.y, false, target_uid, device_id);
+    }
+    MaybeAutoRefreshEmptyPanelOnShow(was_visible);
+}
+
 void ActionTaskbarLeftClick(int anchor_x, int anchor_y, const char *device_id) {
     SelectBatteryIcon(anchor_x, anchor_y, 0, device_id);
 }
@@ -2152,6 +2191,16 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
 
+        case WM_APP_DEFERRED_BALLOON_CLICK: {
+            /* 先处理本次同步调用期间追加的同步回调，再消费冻结的点击快照。 */
+            TrayDeferredBalloonClick click = {};
+            if (!TrayConsumeDeferredBalloonClick(&click)) return 0;
+            const bool was_vis = PanelIsVisible();
+            TrayFinishBalloonClick(click);
+            OpenBalloonTarget(click.tray_uid, click, was_vis);
+            return 0;
+        }
+
         case WM_APP_BG_UPDATE_DONE: {
             if (g_bg_update_thread) {
                 CloseHandle(g_bg_update_thread);
@@ -2210,37 +2259,18 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (ev == NIN_BALLOONUSERCLICK) {
-                /* Shell 可在 NIM_MODIFY 内同步进入此分支；等请求返回后再取设备身份并打开面板。 */
+                /* Shell 可在 NIM_MODIFY 内同步派发点击；先冻结身份，再等请求返回后处理。 */
                 if (TrayIsBalloonRequestInProgress()) {
-                    TrayDeferBalloonClick(clicked_uid);
+                    TrayDeferredBalloonClick click = {};
+                    TrayGetPendingBalloonClick(clicked_uid, &click);
+                    TrayDeferBalloonClick(click);
                     return 0;
                 }
-                bool was_vis = PanelIsVisible();
-                char notified_device_id[64] = {};
-                const bool has_notified_device =
-                    TrayGetPendingBalloonDeviceId(clicked_uid, notified_device_id, sizeof(notified_device_id));
-                TrayCancelPendingBalloon();
-                if (TrayIsNotificationUid(clicked_uid)) {
-                    int idx = -1;
-                    if (has_notified_device) {
-                        for (size_t i = 0; i < g_state.device_count; ++i) {
-                            if (strcmp(g_state.devices[i].id, notified_device_id) == 0) {
-                                idx = static_cast<int>(i);
-                                break;
-                            }
-                        }
-                    } else {
-                        idx = SelectFallbackTrayDeviceIndex(g_state.devices, g_state.device_count);
-                    }
-                    const char *device_id = idx >= 0 ? g_state.devices[idx].id : nullptr;
-                    POINT anchor = {};
-                    if (!TrayGetTaskbarAnchorPoint(&anchor)) GetCursorPos(&anchor);
-                    PanelShow(anchor.x, anchor.y, false, 0, device_id);
-                } else {
-                    POINT anchor = TrayGetAnchorPoint(clicked_uid);
-                    PanelShow(anchor.x, anchor.y, false, clicked_uid);
-                }
-                MaybeAutoRefreshEmptyPanelOnShow(was_vis);
+                TrayDeferredBalloonClick click = {};
+                TrayGetPendingBalloonClick(clicked_uid, &click);
+                const bool was_vis = PanelIsVisible();
+                TrayFinishBalloonClick(click);
+                OpenBalloonTarget(clicked_uid, click, was_vis);
                 return 0;
             }
             if (ev == WM_CONTEXTMENU) {

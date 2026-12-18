@@ -73,9 +73,11 @@ struct PendingBalloon {
     bool hidden = false;
 };
 static PendingBalloon g_pending_balloon;
+static TrayBalloonClickQueue g_deferred_balloon_clicks;
 static bool g_requesting_balloon = false;
 static uint64_t g_balloon_request_id = 0;
 static void RemoveNotificationSlot();
+static void ResetDeferredBalloonClicks();
 
 static bool DetectTaskbarDarkMode() {
     /* Manual Light/Dark in Settings must drive tray icons and the taskbar capsule too;
@@ -1188,6 +1190,7 @@ bool TrayInit(HWND host_hwnd) {
     StopTrayInitRetry();
     g_tray.host_hwnd = host_hwnd;
     TrayCancelPendingBalloon();
+    ResetDeferredBalloonClicks();
     retry_left = 15;
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         g_tray.slots[i] = {};
@@ -1213,6 +1216,7 @@ bool TrayInit(HWND host_hwnd) {
 void TrayShutdown() {
     StopTrayInitRetry();
     TrayCancelPendingBalloon();
+    ResetDeferredBalloonClicks();
     ShutdownTaskbarBattery();
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         RemoveTraySlot(g_tray.slots[i]);
@@ -1378,6 +1382,7 @@ void TraySyncAll(
 void TrayHandleTaskbarCreated() {
     StopTrayInitRetry();
     TrayCancelPendingBalloon();
+    ResetDeferredBalloonClicks();
     retry_left = 15;
     ShutdownTaskbarBattery();
     RemoveNotificationSlot();
@@ -1693,15 +1698,36 @@ void TrayCancelPendingBalloon() {
     g_pending_balloon = {};
 }
 
-bool TrayGetPendingBalloonDeviceId(UINT tray_uid, char *out, size_t out_cap) {
-    if (!g_pending_balloon.active || g_pending_balloon.tray_uid != tray_uid || !out || out_cap == 0) return false;
-    snprintf(out, out_cap, "%s", g_pending_balloon.device_id);
-    return out[0] != '\0';
+bool TrayGetPendingBalloonClick(UINT tray_uid, TrayDeferredBalloonClick *out) {
+    if (!out) return false;
+    *out = {};
+    out->tray_uid = tray_uid;
+    if (!g_pending_balloon.active || g_pending_balloon.tray_uid != tray_uid) return false;
+    out->request_id = g_pending_balloon.request_id;
+    snprintf(out->device_id, sizeof(out->device_id), "%s", g_pending_balloon.device_id);
+    return out->device_id[0] != '\0';
 }
 
-void TrayDeferBalloonClick(UINT tray_uid) {
-    /* Shell 可能在 NIM_MODIFY 内同步派发点击；UI 必须等本次请求返回后再处理。 */
-    PostMessageW(g_tray.host_hwnd, WM_APP_TRAY_CALLBACK, tray_uid, MAKELPARAM(NIN_BALLOONUSERCLICK, tray_uid));
+static void ResetDeferredBalloonClicks() {
+    g_deferred_balloon_clicks.Clear();
+}
+
+void TrayDeferBalloonClick(const TrayDeferredBalloonClick &click) {
+    /* 身份由调用点在点击回调内冻结；这里不再读取可能已被隐藏清空的 pending。 */
+    g_deferred_balloon_clicks.Push(click);
+    /* 消息只负责唤醒；目标身份保存在 tray 内部，不依赖回调执行时仍然存在的 pending。 */
+    if (g_tray.host_hwnd) PostMessageW(g_tray.host_hwnd, WM_APP_DEFERRED_BALLOON_CLICK, 0, 0);
+}
+
+bool TrayConsumeDeferredBalloonClick(TrayDeferredBalloonClick *out) {
+    return g_deferred_balloon_clicks.Pop(out);
+}
+
+void TrayFinishBalloonClick(const TrayDeferredBalloonClick &click) {
+    if (!g_pending_balloon.active || g_pending_balloon.tray_uid != click.tray_uid ||
+        g_pending_balloon.request_id != click.request_id) return;
+    /* 旧点击只清理自己的通知；请求身份不同就不能撤销新的待展示通知。 */
+    TrayCancelPendingBalloon();
 }
 
 static void ClearBalloonForUid(UINT tray_uid) {
@@ -1781,7 +1807,6 @@ bool TrayShowWarningBalloon(const TrayNotificationBatch &batch, const wchar_t *t
     g_requesting_balloon = true;
     g_pending_balloon = pending;
     g_pending_balloon.title = g_pending_balloon.title_storage;
-
     bool accepted = false;
     if (slot_idx >= 0) accepted = NotifyIcon(g_tray.slots[slot_idx], pending.title, pending.body);
     /* 只要已发出 NIM_MODIFY，之后的同步或异步回调都必须按新状态处理。 */
@@ -1830,6 +1855,7 @@ bool TrayShowWarningBalloon(const TrayNotificationBatch &batch, const wchar_t *t
 }
 
 void TrayOnBalloonEvent(UINT tray_uid, UINT event) {
+    /* 隐藏可清空 pending，但独立点击快照继续保留，目标设备身份不会丢失。 */
     if (!g_pending_balloon.active || g_pending_balloon.tray_uid != tray_uid) return;
     if (event == NIN_BALLOONSHOW) {
         /* 只有真实展示回调才能锁存；Shell 的 TRUE 返回值不能作为展示凭据。
