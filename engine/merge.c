@@ -322,6 +322,13 @@ void octans_merge_normalize_reading(octans_proto_reading_t *reading) {
     /* #173：ATK HUB 3.2.36 将有线 MI_00 误报为键盘，接收器名称也不含型号。
      * 两种记录统一为鼠标，并保留接收器原有的固定设备 ID。 */
     if (is_compx_vxe_r1_nk(reading)) reading->kind = OCTANS_DEV_MOUSE;
+    /* #202：名称分片超时时保留 M720 的正式型号与实例单位 ID。 */
+    if (reading->vid == 0x046Du && reading->pid == 0xB015u &&
+        reading->conn == OCTANS_CONN_BLUETOOTH &&
+        !strncmp(reading->stable_id, "hidpp:", 6)) {
+        reading->kind = OCTANS_DEV_MOUSE;
+        wcscpy(reading->name, L"M720 Triathlon Multi-Device Mouse");
+    }
     /* #189：有线 Rainy75 与 5088 接收器共用既有固定 ID。 */
     if (reading->vid == 0x320Fu && reading->pid == 0x5055u &&
         reading->kind == OCTANS_DEV_KEYBOARD && reading->conn == OCTANS_CONN_WIRED &&
@@ -424,7 +431,7 @@ static int slot_blocked_by_sibling(const octans_device_slot_t *s,
     if (strcmp(r->stable_id, s->last_stable_id) == 0) return 0;
     if (!strncmp(r->stable_id, "rapoo:", 6) && !strncmp(s->last_stable_id, "rapoo:", 6)) return 1;
     if (r->conn == OCTANS_CONN_UNKNOWN || s->view.conn != r->conn) return 0;
-    return updated_this_tick_i ||
+    return s->poll_deferred || updated_this_tick_i ||
            has_same_bus_sibling_in_batch(readings, count, s->last_stable_id, r->vid, r->conn);
 }
 
@@ -632,8 +639,14 @@ static void apply_readings(octans_merge_state_t *m,
 
     const octans_proto_reading_t *vgn_battery = NULL;
     int vgn_radio_online = 0;
+    unsigned vxe_radios = 0, vxe_wired = 0;
     for (size_t i = 0; i < count; ++i) {
         const octans_proto_reading_t *r = &readings[i];
+        if (r->valid && !r->asleep && !r->offline) {
+            int role = octans_vxe_compx_role(r->vid, r->pid);
+            if (role > 0) vxe_radios |= 1u << role;
+            if (role < 0) vxe_wired |= 1u << -role;
+        }
         octans_conn_kind_t conn = vgn_f1_v2_se_conn(r);
         if (conn == OCTANS_CONN_UNKNOWN || r->asleep || r->offline || (!r->valid && !r->link_online)) continue;
         if (conn == OCTANS_CONN_DONGLE_24G) vgn_radio_online = 1;
@@ -656,7 +669,6 @@ static void apply_readings(octans_merge_state_t *m,
         r = &canonical;
         octans_conn_kind_t vgn_conn = vgn_f1_v2_se_conn(r);
         octans_merge_key(r, key, sizeof(key));
-
         int idx = find_matching_slot(m, r, key, readings, count, updated_this_tick);
         if (idx < 0) {
             if (!r->valid) {

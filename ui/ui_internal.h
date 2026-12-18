@@ -85,7 +85,8 @@ constexpr float GlobalMenuWidth = 220.f;
 enum MenuMode : uint8_t {
     MENU_MODE_TRAY          = 0, /* Right-click on taskbar tray icon: full menu */
     MENU_MODE_PANEL_DEVICE  = 1, /* Right-click on a device card in flyout: Pin/Unpin + Rename only */
-    MENU_MODE_PANEL_GENERAL = 2  /* Panel '...' button: general settings, no Rename */
+    MENU_MODE_PANEL_GENERAL = 2, /* Panel '...' button: general settings, no Rename */
+    MENU_MODE_TASKBAR       = 3  /* Same menu as tray, with a capsule scan target */
 };
 
 /* Continuous tray scale in [0.0f .. 1.50f]:
@@ -325,7 +326,7 @@ enum CapsuleAnchor : uint8_t {
     ANCHOR_AUTO, ANCHOR_CUSTOM, ANCHOR_FIRST, ANCHOR_BEFORE_APPS, ANCHOR_AFTER_APPS, ANCHOR_LAST
 };
 
-constexpr int kMinCapsuleGap = -5;
+constexpr int kMinCapsuleGap = -6;
 constexpr int kDefaultCapsuleGap = 2;
 constexpr int kMaxCapsuleGap = 12;
 
@@ -406,7 +407,7 @@ struct UiState : DisplayPrefs {
     HWND active_menu_hwnd = nullptr;
 
     SRWLOCK pending_lock = SRWLOCK_INIT;
-    octans_device_view_t pending_devices[MAX_DEVICES] = {};
+    octans_device_view_t pending_devices[OCTANS_SNAPSHOT_CAP] = {};
     size_t pending_count = 0;
     bool has_pending_devices = false;
 
@@ -489,7 +490,7 @@ size_t CountActivePinnedDevices(const UiState &st);
 
 /* Shared controller actions called by panel & tray. */
 void ActionTriggerRefresh();
-void ActionTriggerFullScan();
+void ActionTriggerFullScan(const char *taskbar_device = nullptr);
 void ActionTogglePinDevice(const char *device_id);
 void ActionSetFollowMode(unsigned mask);
 void ActionRemoveDevice(const char *device_id);

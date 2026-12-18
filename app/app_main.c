@@ -31,7 +31,7 @@
 #define TIMER_RESUME_DEBOUNCE  2
 #define TIMER_SMOKE_EXIT       3
 
-enum { RESCAN_BACKGROUND = 1, RESCAN_MANUAL = 2, RESCAN_UI = 4, RESCAN_WAKE = 8 };
+enum { RESCAN_BACKGROUND = 1, RESCAN_MANUAL = 2, RESCAN_UI = 4, RESCAN_HOTPLUG = 8, RESCAN_WAKE = 16 };
 
 typedef struct pending_alias_cmd {
     char id[64];
@@ -163,6 +163,7 @@ static void init_default_autostart(octans_app_t *app) {
 /* Non-blocking UI -> Backend callbacks (safe on Win32 UI thread). */
 static void request_rescan(octans_app_t *app, LONG reason) {
     if (!app) return;
+    if (reason == RESCAN_MANUAL) octans_engine_invalidate_scan(app->eng);
     InterlockedOr(&app->rescan_requests, reason);
     if (app->wake_event) SetEvent(app->wake_event);
 }
@@ -410,7 +411,7 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
     static const DWORD delays[] = {1500u, 3500u, 6000u};
     size_t retry_index = 0;
     uint64_t retry_at = 0;
-    if (!app->smoke_ms && !octans_hid_paused() && !octans_engine_get_devices(app->eng, NULL, 0))
+    if (!app->smoke_ms && !octans_hid_paused())
         retry_at = GetTickCount64() + (app->silent_mode ? delays[0] : 1200u);
 
     octans_poll_schedule_init(&app->poll_sched, GetTickCount64(), app->poll_sched.interval_ms);
@@ -451,14 +452,16 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
             }
             if (octans_poll_schedule_set_interval(&app->poll_sched, changed_at, interval_ms)) {
                 octans_engine_set_poll_interval_ms(app->eng, interval_ms);
+                app->poll_sched.next_poll_ms = octans_engine_next_poll(app->eng, changed_at + interval_ms);
                 /* Saving the interval wakes this thread to reschedule only.
                  * Never consume a simultaneous hotplug or manual request. */
                 requests &= ~RESCAN_UI;
             }
         }
-        /* 冷启动空结果按短退避重试，同时保留唤醒单次即时查询。 */
-        if (retry_at && GetTickCount64() >= retry_at) requests |= RESCAN_BACKGROUND;
-        if (requests == RESCAN_WAKE && !reload && GetTickCount64() < app->poll_sched.next_poll_ms) {
+        int recheck = retry_at && GetTickCount64() >= retry_at;
+        int due = GetTickCount64() >= app->poll_sched.next_poll_ms;
+        /* 唤醒优先只查询当前鼠标；冷启动重试和热插拔仍走各自的发现路径。 */
+        if (requests == RESCAN_WAKE && !reload && !due && !recheck) {
             int status = octans_engine_poll_waking(app->eng);
             if (status == OCTANS_OK) continue;
             if (status == OCTANS_ERR_TIMEOUT) {
@@ -467,23 +470,26 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
                 continue;
             }
         }
-        if (GetTickCount64() >= app->poll_sched.next_poll_ms || requests || reload) {
-            int status;
-            if (requests & RESCAN_MANUAL) {
-                status = octans_engine_poll(app->eng, 1);
-            } else {
-                status = octans_engine_poll_background(app->eng, (requests & ~RESCAN_WAKE) || reload);
-            }
-            if (retry_at) {
+        if (due || requests || reload || recheck) {
+            int rc;
+            if (requests & RESCAN_MANUAL) rc = octans_engine_poll(app->eng, 1);
+            else if (reload || (requests & (RESCAN_UI | RESCAN_BACKGROUND)))
+                rc = octans_engine_poll_background(app->eng, 1);
+            else if (requests & RESCAN_HOTPLUG) rc = octans_engine_discover(app->eng, 0);
+            else if (due || (requests & RESCAN_WAKE)) rc = octans_engine_poll_background(app->eng, 0);
+            else if (octans_engine_get_devices(app->eng, NULL, 0))
+                rc = octans_engine_discover(app->eng, 1);
+            else rc = octans_engine_poll_background(app->eng, 1);
+
+            if (recheck) {
                 retry_at = 0;
-                if (app->silent_mode && !octans_hid_paused() && ++retry_index < ARRAYSIZE(delays) &&
-                    !octans_engine_get_devices(app->eng, NULL, 0))
+                if (app->silent_mode && !octans_hid_paused() && ++retry_index < ARRAYSIZE(delays))
                     retry_at = GetTickCount64() + delays[retry_index];
             }
             /* 超时同样推进排程，避免下一轮立即重新抢锁。 */
             octans_poll_schedule_mark_polled(&app->poll_sched, GetTickCount64());
             /* Never spin on an expired device deadline after a timeout or suspend. */
-            if (status == OCTANS_OK)
+            if (rc == OCTANS_OK)
                 app->poll_sched.next_poll_ms = octans_engine_next_poll(app->eng, app->poll_sched.next_poll_ms);
         } else if (wait_rc == WAIT_TIMEOUT) {
             octans_engine_service_barracuda(app->eng);
@@ -511,7 +517,16 @@ static LRESULT CALLBACK app_ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             if (wp == DBT_DEVICEARRIVAL ||
                 wp == DBT_DEVICEREMOVECOMPLETE ||
                 wp == DBT_DEVNODES_CHANGED) {
-                SetTimer(hwnd, TIMER_HOTPLUG_DEBOUNCE, 600u, NULL);
+                if (wp != DBT_DEVNODES_CHANGED) octans_engine_invalidate_scan(g_app.eng);
+                if (wp == DBT_DEVICEARRIVAL && lp) {
+                    const DEV_BROADCAST_DEVICEINTERFACE_W *db = (const DEV_BROADCAST_DEVICEINTERFACE_W *)lp;
+                    size_t offset = offsetof(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name);
+                    if (db->dbcc_devicetype == DBT_DEVTYP_DEVICEINTERFACE && db->dbcc_size > offset &&
+                        wmemchr(db->dbcc_name, 0, (db->dbcc_size - offset) / sizeof(wchar_t)))
+                        octans_engine_note_arrival(g_app.eng, db->dbcc_name);
+                }
+                if (!SetTimer(hwnd, TIMER_HOTPLUG_DEBOUNCE, 600u, NULL))
+                    request_rescan(&g_app, RESCAN_HOTPLUG);
             }
             return TRUE;
 
@@ -553,7 +568,7 @@ static LRESULT CALLBACK app_ctrl_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             if (wp == TIMER_HOTPLUG_DEBOUNCE) {
                 KillTimer(hwnd, wp);
                 if (!octans_hid_paused() && !g_app.resume_due)
-                    request_rescan(&g_app, RESCAN_BACKGROUND);
+                    request_rescan(&g_app, RESCAN_HOTPLUG);
                 return 0;
             }
             if (wp == TIMER_SMOKE_EXIT) {

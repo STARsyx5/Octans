@@ -36,7 +36,7 @@ static constexpr UINT_PTR TIMER_TASKBAR_REFRESH   = 8;
 static constexpr UINT_PTR TIMER_DIAG_SETTLE       = 9;
 static constexpr UINT_PTR TIMER_MOUSE_IDLE        = 10;
 static constexpr uint64_t kAutoUpdateIntervalSec = 86400ULL;
-static octans_device_view_t g_deferred_devices[MAX_DEVICES] = {};
+static octans_device_view_t g_deferred_devices[OCTANS_SNAPSHOT_CAP] = {};
 static size_t g_deferred_count = 0;
 static bool g_has_deferred = false;
 
@@ -889,7 +889,6 @@ void OnPanelClosed() {
 }
 
 static void FilterAndStoreDevices(const octans_device_view_t *devices, size_t count) {
-    if (count > MAX_DEVICES) count = MAX_DEVICES;
     if (g_resolve_input) {
         g_resolve_input(g_state.backend_ctx, 0, OCTANS_DEV_MOUSE, g_state.active_mouse);
         if (g_pending_keyboard && GetTickCount64() - g_input_time[1] < OCTANS_MOUSE_IDLE_MS) {
@@ -903,6 +902,9 @@ static void FilterAndStoreDevices(const octans_device_view_t *devices, size_t co
     }
     size_t out_n = 0;
     if (devices) {
+        /* Filter the whole backend snapshot before applying the display cap.
+         * Preserve ordinary panel ordering unless capacity is under pressure. */
+        for (int tier = 0; tier < (count > MAX_DEVICES ? 4 : 1); ++tier)
         for (size_t i = 0; i < count && out_n < MAX_DEVICES; ++i) {
             if (devices[i].power_state == OCTANS_PWR_OFFLINE && !strcmp(g_state.last_mouse.id, devices[i].id))
                 g_state.last_mouse.id[0] = '\0';
@@ -910,6 +912,12 @@ static void FilterAndStoreDevices(const octans_device_view_t *devices, size_t co
             if (!octans_mouse_visible(&devices[i], nullptr)) continue;
             if (devices[i].kind == OCTANS_DEV_MOUSE && devices[i].battery_percent < 0 &&
                 strcmp(g_state.active_mouse, devices[i].id)) continue;
+            if (count > MAX_DEVICES) {
+                bool live = devices[i].power_state != OCTANS_PWR_OFFLINE &&
+                            devices[i].power_state != OCTANS_PWR_SLEEPING;
+                int rank = (IsDevicePinned(g_state, devices[i].id) ? 0 : 2) + (live ? 0 : 1);
+                if (rank != tier) continue;
+            }
             g_state.raw_kinds[out_n] = devices[i].kind;
             g_state.devices[out_n] = devices[i];
             octans_device_kind_t ov = GetDeviceKindOverride(g_state, devices[i].id);
@@ -998,7 +1006,16 @@ static void CommitDeviceSnapshotNow(const octans_device_view_t *devices, size_t 
 }
 
 static void ApplyDeviceSnapshotOnUiThread(const octans_device_view_t *devices, size_t count) {
-    if (count > MAX_DEVICES) count = MAX_DEVICES;
+    if (count > OCTANS_SNAPSHOT_CAP) count = OCTANS_SNAPSHOT_CAP;
+
+    if (devices && count && devices[0].startup_preview) {
+        if (g_state.initial_scan_done || g_has_deferred || g_state.refresh_pending) return;
+        if (devices[0].startup_preview == 2) count = 0;
+        FilterAndStoreDevices(devices, count);
+        PanelOnDevicesChanged(g_state.devices, g_state.device_count);
+        TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
+        return;
+    }
 
     /* During active scan while panel is visible: immediately reflect discovered devices behind
      * the frosted scan veil so the user sees them appearing live, while keeping the scan overlay
@@ -1032,17 +1049,35 @@ static void ApplyDeviceSnapshotOnUiThread(const octans_device_view_t *devices, s
     CommitDeviceSnapshotNow(devices, count);
 }
 
-static void TriggerRefresh(void (*request)(void *ctx)) {
+static void TriggerRefresh(void (*request)(void *ctx), bool manual = false) {
     g_state.refresh_pending = true;
-    PanelTriggerRefreshSpin();
+    PanelTriggerRefreshSpin(manual);
     if (request) request(g_state.backend_ctx);
 }
 
-void ActionTriggerRefresh() {
-    TriggerRefresh(g_state.ops.request_refresh);
+static void DiscardSupersededScan() {
+    AcquireSRWLockExclusive(&g_state.pending_lock);
+    g_state.has_pending_devices = false;
+    ReleaseSRWLockExclusive(&g_state.pending_lock);
+    g_has_deferred = false;
+    if (g_state.host_hwnd) KillTimer(g_state.host_hwnd, TIMER_SCAN_SETTLE);
 }
 
-void ActionTriggerFullScan() {
+void ActionTriggerRefresh() {
+    DiscardSupersededScan();
+    TriggerRefresh(g_state.ops.request_refresh, true);
+}
+
+// Open only after both nested popup loops return, including a scan from a capsule.
+static struct {
+    int x, y;
+    UINT uid;
+    char device_id[64];
+    bool valid;
+} pending_open;
+
+void ActionTriggerFullScan(const char *taskbar_device) {
+    DiscardSupersededScan();
     /* Full scan clears hidden device exclusions so previously deleted devices can be rediscovered. */
     if (g_state.hidden_count > 0) {
         g_state.hidden_count = 0;
@@ -1061,7 +1096,12 @@ void ActionTriggerFullScan() {
     g_state.scan_started_ms = GetTickCount64();
     g_state.refresh_pending = false;
 
-    if (!PanelIsVisible() && g_state.host_hwnd) {
+    if (taskbar_device && g_state.modal_open) {
+        POINT anchor = {};
+        if (!TaskbarGetAnchorPoint(&anchor, taskbar_device)) TrayGetTaskbarAnchorPoint(&anchor);
+        pending_open = {anchor.x, anchor.y, 0, {}, true};
+        snprintf(pending_open.device_id, sizeof(pending_open.device_id), "%s", taskbar_device);
+    } else if (!PanelIsVisible() && g_state.host_hwnd) {
         PostMessageW(g_state.host_hwnd, WM_APP_SHOW_PANEL, static_cast<WPARAM>(-1), static_cast<LPARAM>(-1));
     }
     PanelTriggerRefreshSpin();
@@ -1924,15 +1964,6 @@ static void MaybeAutoRefreshEmptyPanelOnShow(bool was_visible) {
     }
 }
 
-// A tray event can arrive midway through the settings fade. Wait until
-// both nested popup loops return, so their cleanup cannot hide the new panel.
-static struct {
-    int x, y;
-    UINT uid;
-    char device_id[64];
-    bool valid;
-} pending_open;
-
 void ActionShowContextMenu(int screen_x, int screen_y, int clicked_device_index, MenuMode mode) {
     // Tray callbacks are dispatched even inside the settings message loop.
     if (g_state.modal_open) return;
@@ -2137,7 +2168,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_APP_DEVICES_UPDATED: {
-            octans_device_view_t local[MAX_DEVICES];
+            octans_device_view_t local[OCTANS_SNAPSHOT_CAP];
             size_t count = 0;
             bool has = false;
             AcquireSRWLockExclusive(&g_state.pending_lock);
@@ -2195,7 +2226,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
             }
-            ActionShowContextMenu(req.x, req.y, dev_idx, MENU_MODE_TRAY);
+            ActionShowContextMenu(req.x, req.y, dev_idx, MENU_MODE_TASKBAR);
             return 0;
         }
 
@@ -2431,7 +2462,7 @@ extern "C" void octans_ui_on_devices_changed(const octans_device_view_t *devices
     using namespace octans_ui;
     UiState &st = GetState();
     if (!st.initialized) return;
-    if (count > MAX_DEVICES) count = MAX_DEVICES;
+    if (count > OCTANS_SNAPSHOT_CAP) count = OCTANS_SNAPSHOT_CAP;
 
     if (GetCurrentThreadId() == st.ui_thread_id) {
         ApplyDeviceSnapshotOnUiThread(devices, count);

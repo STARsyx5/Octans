@@ -804,6 +804,7 @@ static int hidpp_query_slot(hidpp_channel_t *ch,
 }
 
 size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
+                             const uint8_t *query,
                              const octans_hid_info_t *ifaces,
                              size_t iface_count,
                              const int *skip,
@@ -816,7 +817,7 @@ size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
     size_t count = 0;
 
     for (size_t i = 0; i < iface_count && count < max_out; ++i) {
-        if (ifaces[i].vid != OCTANS_LOGITECH_VID || seen_group[i] || (skip && skip[i])) continue;
+        if (!query[i] || ifaces[i].vid != OCTANS_LOGITECH_VID || seen_group[i] || (skip && skip[i])) continue;
         if (selected && !selected(ctx, NULL)) break;
 
         const octans_hid_info_t *long_if = NULL;
