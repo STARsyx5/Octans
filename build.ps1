@@ -176,6 +176,11 @@ if ($LASTEXITCODE -ne 0) { throw "Updater test compilation failed" }
 & .\build\test_updater.exe
 if ($LASTEXITCODE -ne 0) { throw "Updater tests failed" }
 
+& clang++ @uiFlags -nostdlib++ tests\test_alert.cpp -o build\test_alert.exe
+if ($LASTEXITCODE -ne 0) { throw "低电量通知测试编译失败" }
+& .\build\test_alert.exe
+if ($LASTEXITCODE -ne 0) { throw "低电量通知测试失败" }
+
 & clang++ @uiFlags -nostdlib++ tests\test_fonts.cpp ui\ui_fonts.cpp -ldwrite -lgdi32 -luser32 -o build\test_fonts.exe
 if ($LASTEXITCODE -ne 0) { throw "字体测试编译失败" }
 & .\build\test_fonts.exe
@@ -206,6 +211,18 @@ $orderTestLibs = ($backendLibs + $uiLibs) | Select-Object -Unique
 if ($LASTEXITCODE -ne 0) { throw "任务栏排列测试编译失败" }
 & .\build\test_taskbar_order.exe
 if ($LASTEXITCODE -ne 0) { throw "任务栏排列测试失败" }
+
+Write-Host "[4.2/7] Building & running build\test_tray_alert.exe..."
+$alertTestLib = "build\liboctans_ui_alert_test.a"
+Copy-Item -LiteralPath $libOut -Destination $alertTestLib -Force
+& llvm-ar d $alertTestLib ui_tray.o ui_api.o
+if ($LASTEXITCODE -ne 0) { throw "通知测试库裁剪失败" }
+& llvm-ar r $alertTestLib (Join-Path $PSScriptRoot "build\obj_ui\ui_api.o")
+if ($LASTEXITCODE -ne 0) { throw "通知测试库更新失败" }
+& clang++ @uiFlags -nostdlib++ tests\test_tray_alert.cpp $alertTestLib @orderTestLibs -o build\test_tray_alert.exe
+if ($LASTEXITCODE -ne 0) { throw "通知请求边界测试编译失败" }
+& .\build\test_tray_alert.exe
+if ($LASTEXITCODE -ne 0) { throw "通知请求边界测试失败" }
 
 Write-Host "[5/7] Building build\Octans.exe (Combined Tray App)..."
 $resObj = "build\obj_app\octans_res.o"

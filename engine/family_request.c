@@ -75,6 +75,64 @@ int octans_proto_parse_razer90(const uint8_t *buf,
     return parse_razer90_internal(buf, len, expected_cmd, 0, 0x00u, out_status, out_val);
 }
 
+/* #229：ZHub 1.0.31 的 app.so（1059944/1059b7a）发送单个 EE 分片，
+ * 通过 FE 属性读取。仅请求电量（07），绝不写入或查询底座。 */
+void octans_proto_build_zg4(uint8_t seq, uint8_t req[64]) {
+    const uint8_t packet[] = {0xCD,0xEE,0x80,0,6,0,0xFF,seq,2,0xFE,7,0xAA};
+    memset(req, 0, 64);
+    memcpy(req, packet, sizeof(packet));
+}
+
+int octans_proto_parse_zg4(const uint8_t *b, size_t len, uint8_t seq, octans_proto_reading_t *out) {
+    /* #229：回包为 CE EA ... FF seq 04 07 64 00 00 AA。拒绝 FC 确认、其他属性、
+     * 过期序号和不完整分片；依据为 ZHub 的 1060c70/1060ce7 处实现。 */
+    if (!b || !out || len != 64u || memcmp(b, "\xCE\xEA\x80\0\x08\0\xFF", 7) ||
+        b[7] != seq || b[8] != 4 || b[9] != 7 || b[13] != 0xAA || (b[10] & 127) > 100) return 0;
+    out->battery_percent = b[10] & 127;
+    out->power_state = b[10] & 128 ? OCTANS_PWR_CHARGING : OCTANS_PWR_DISCHARGING;
+    out->valid = 1;
+    return 1;
+}
+
+static int zg4_reply(const uint8_t *b, size_t len, void *ctx, octans_proto_reading_t *out) {
+    return octans_proto_parse_zg4(b, len, *(const uint8_t *)ctx, out);
+}
+
+/* #231：Synapse 的 AudioMxicMabelT1 使用 01 号报告，其 PA 包头比
+ * 02 号报告耳机更短。PI 负载从第 10 字节之后开始。 */
+void octans_proto_build_mabel(uint8_t cmd, uint8_t req[64]) {
+    memset(req, 0, 64);
+    memcpy(req, "\x01\x80\x08PA\x08\x08\x03", 8);
+    req[8] = cmd;
+}
+
+int octans_proto_parse_mabel(const uint8_t *b, size_t len, uint8_t cmd, octans_proto_reading_t *out) {
+    /* 回包格式为 01 80 0E PI 08 ... 04 00 <cmd> 01 01 <value>。
+     * 忽略 #231 中交错出现的 0E 88 确认和主动上报的 02 事件。 */
+    if (!b || !out || len != 64u || memcmp(b, "\x01\x80\x0EPI\x08", 6) ||
+        b[11] != 4 || b[12] || b[13] != cmd || b[14] != 1 || b[15] != 1) return 0;
+    const uint8_t value = b[16];
+    if (cmd == 0x20 && value <= 1) {
+        out->link_online = value;
+        out->offline = !value;
+        if (!value) {
+            out->valid = 0;
+            out->battery_percent = -1;
+            out->power_state = OCTANS_PWR_OFFLINE;
+        }
+        return 1;
+    }
+    if (cmd == 0x2A && value <= 1) {
+        out->power_state = value ? OCTANS_PWR_CHARGING : OCTANS_PWR_DISCHARGING;
+        return 1;
+    }
+    if (cmd != 0x21 || value > 100 || out->offline) return 0;
+    out->battery_percent = (int8_t)value;
+    if (out->power_state != OCTANS_PWR_CHARGING) out->power_state = OCTANS_PWR_DISCHARGING;
+    out->valid = 1;
+    return 1;
+}
+
 void octans_proto_build_razer_pa(uint8_t cmd_id, uint8_t cmd_type, uint8_t out64[64]) {
     memset(out64, 0, 64);
     out64[0] = 0x02u;
@@ -427,9 +485,31 @@ static int parse_atk_phantom_data(const uint8_t *buf, size_t len, uint8_t cmd, u
     return 1;
 }
 
+/* #232：ATK HUB 3.2.37 的 BITMOUSE 接口中，1155 是 L1 接收器。
+ * 必须先确认配对鼠标的 CID/MID 为 (1,1)，才能发布 ZERO 名称。 */
+void octans_proto_build_zero(uint8_t cmd, int wired, uint8_t req[64]) {
+    octans_proto_build_atk_phantom(cmd, req);
+    req[5] = wired ? 0 : 1;
+    if (cmd == 0x4A) {
+        req[3] = 8;
+        req[7] = 6;
+    }
+    req[1] = octans_crc_sum_range(req, 2u, 7u);
+}
+
+int octans_proto_parse_atk_l1_model(const uint8_t *b, size_t len, int *zero) {
+    uint8_t op;
+    if (!zero || !b || len != 64 || b[0] != 8 || !parse_atk_phantom_data(b, len, 0x4A, &op) ||
+        b[6] != 6 || op) return 0;
+    *zero = !memcmp(b + 8, "\1\1\0\0\0", 5);
+    return 1;
+}
+
 int octans_proto_parse_atk_phantom_battery(const uint8_t *buf, size_t len, octans_proto_reading_t *out) {
     uint8_t percent;
     if (!out || !parse_atk_phantom_data(buf, len, 0x07u, &percent) || percent > 100u) return 0;
+    /* 鼠标通过 USB 连接时，空闲接收器会返回零，不能据此判定电量耗尽。 */
+    if (!percent && out->vid == 0x373Bu && out->pid == 0x1155u) return 0;
     out->battery_percent = (int8_t)percent;
     out->power_state = OCTANS_PWR_DISCHARGING;
     out->valid = 1;
@@ -439,6 +519,7 @@ int octans_proto_parse_atk_phantom_battery(const uint8_t *buf, size_t len, octan
 int octans_proto_parse_atk_phantom_charging(const uint8_t *buf, size_t len, octans_proto_reading_t *out) {
     uint8_t charging;
     if (!out || !parse_atk_phantom_data(buf, len, 0x0Fu, &charging)) return 0;
+    if (out->vid == 0x373Bu && (out->pid == 0x1154u || out->pid == 0x1155u) && charging > 1u) return 0;
     out->power_state = charging ? OCTANS_PWR_CHARGING : OCTANS_PWR_DISCHARGING;
     return 1;
 }
@@ -3290,6 +3371,24 @@ int octans_proto_parse_beken_push(const uint8_t *buf, size_t len, octans_proto_r
     uint8_t sub = buf[3];
     uint8_t raw = buf[4];
 
+    /* #228：1D57:FA60 为共用标识。G3 Pro 通过 USB 充电时上报的是冻结电量，
+     * 但接收器实时上报的电量仍然可用。 */
+    int cable = out->vid == 0x1D57u && out->pid == 0x212Cu;
+    if (cable || (dev_id == 0x0Eu && out->vid == 0x1D57u && out->pid == 0xFA60u &&
+                  out->conn == OCTANS_CONN_DONGLE_24G &&
+                  !_wcsicmp(out->name, L"2.4G Wireless Device"))) {
+        if (len != 5u || dev_id != 0x0Eu || buf[2] != 0x40u ||
+            (cable && out->conn != OCTANS_CONN_WIRED) || sub < 1u || sub > 3u) return 0;
+        int frozen = cable && sub == 3u;
+        if (sub != 2u && (raw > 100u || (!raw && !frozen))) return 0;
+        wcscpy(out->name, L"Attack Shark G3 Pro");
+        out->battery_percent = frozen ? -1 : (sub == 2u ? 100 : (int8_t)raw);
+        out->power_state = sub == 2u ? OCTANS_PWR_FULL :
+                           sub == 3u ? OCTANS_PWR_CHARGING : OCTANS_PWR_DISCHARGING;
+        out->valid = 1;
+        return 1;
+    }
+
     static const struct {
         uint8_t id;
         char brand;
@@ -3342,12 +3441,12 @@ int octans_proto_parse_beken_push(const uint8_t *buf, size_t len, octans_proto_r
         chg = 1;
         is_full = 1;
     } else if (raw > 0u && raw <= 100u) {
-        /* #213/#214: GM3324D.exe 0x413999 / 0x414878 converts steps 1..10.
-         * FA60 and the model byte are both shared. Require the HID product,
-         * never a user alias or a generic Beken name. */
-        if (dev_id == 0x01u && raw <= 10u && len == 5u && buf[2] == 0x40u &&
+        /* GM3323D.exe（0x416cc8）和 GM3324D.exe（0x414878）按十档转换电量。
+         * FA60 为共用标识；#226、#236 的型号字节为 00，#213 为 01。 */
+        if (raw <= 10u && len == 5u && buf[2] == 0x40u &&
             out->vid == 0x1D57u && out->pid == 0xFA60u && out->conn == OCTANS_CONN_DONGLE_24G &&
-            _wcsicmp(out->name, L"GM3324D Pro") == 0) {
+            ((dev_id <= 0x01u && _wcsicmp(out->name, L"GM3324D Pro") == 0) ||
+             (dev_id == 0x00u && _wcsicmp(out->name, L"GM3323D") == 0))) {
             pct = (uint8_t)(raw * 10u);
             out->is_estimated = 1;
         } else {
@@ -6704,6 +6803,21 @@ int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *
         int variant = xvi_mouse_variant(info->pid);
         if (variant && e->variant != variant) return 0;
     }
+    if (info->vid == 0x3654u && info->pid == 0x5055u)
+        return e->variant == VAR_INDEP_ZG4 && info->interface_num == 4 &&
+               !info->is_bluetooth && !info->is_system_exclusive && !info->feature_len &&
+               info->input_len == 64 && info->output_len == 64 &&
+               info->usage_page == 0xFF05 && info->usage == 1 && !_wcsicmp(info->product, L"ZhuAudio ZG4");
+    if (info->vid == 0x1532u && info->pid == 0x053Cu)
+        return e->variant == VAR_RAZER_MABEL && info->interface_num == 3 &&
+               !info->is_bluetooth && !info->is_system_exclusive && !info->feature_len &&
+               info->input_len == 64 && info->output_len == 64 &&
+               info->usage_page == 0xFF00 && !info->usage;
+    if (info->vid == 0x373Bu && (info->pid == 0x1154u || info->pid == 0x1155u))
+        return e->variant == VAR_ATK_PHANTOM_8K && pid == info->pid && info->interface_num == 3 &&
+               !info->is_bluetooth && !info->is_system_exclusive && !info->feature_len &&
+               info->input_len == 64 && info->output_len == 64 &&
+               info->usage_page == 0xFF05 && info->usage == 1;
     if (pid == 0xFFFFu && !info->is_bluetooth && octans_proto_skip_generic_iface(info)) return 0;
     if (up != 0u && up != info->usage_page) return 0;
     if (u != 0u && u != info->usage) return 0;
@@ -7133,6 +7247,10 @@ int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *
         }
     }
     if (e->variant == VAR_INDEP_BEKEN_PUSH) {
+        if (info->pid == 0x212Cu)
+            return pid == info->pid && !info->is_bluetooth && !info->is_system_exclusive &&
+                   info->interface_num == 2 && info->usage == 0u && info->input_len == 5u &&
+                   !_wcsicmp(info->product, L"G3PRO Mouse");
         /* Inphic 1D57:FA65 rev 0x16 uses UP=0x000A for push and UP=0xFF00 for config write;
          * only rev 0x18 reads status push from UP=0xFF00 (verified in Inphic.exe 0x409E20/0x40A370). */
         if (up == 0xFF00u && pid == 0xFA65u && info->version != 0u && (info->version & 0xFFu) != 0x18u) {
@@ -7824,8 +7942,12 @@ static int run_passive_listen_live(const proto_entry_t *e,
     }
     /* Beken 0x1D57 passive push (Inphic IN10 / In9 Pro / Attack Shark) emits a 2.0 s heartbeat.
      * Wait out one full period + margin (returns immediately once the first valid push arrives). */
-    if (e->family == FAM_INDEP && e->variant == VAR_INDEP_BEKEN_PUSH && dur < 2300u) {
-        dur = 2300u;
+    if (e->family == FAM_INDEP && e->variant == VAR_INDEP_BEKEN_PUSH) {
+        /* G3 Pro 接收器约每 4 秒发送一次心跳；不要延长已具名 FA60 鼠标的等待时间。 */
+        uint32_t window = info->pid == 0xFA60u && info->input_len == 5u &&
+                          info->usage == 0u && !_wcsicmp(info->product, L"2.4G Wireless Device")
+                          ? 4500u : 2300u;
+        if (dur < window) dur = window;
     }
     /* AULA G9 headset (C-Media receiver) pushes one status frame per second and ignores host
      * writes, so the listen window must span a full heartbeat period. */
@@ -7840,6 +7962,7 @@ static int run_passive_listen_live(const proto_entry_t *e,
     while (GetTickCount64() < deadline) {
         uint8_t buf[128];
         int n = octans_hid_read_input(&dev, buf, sizeof(buf), 80);
+        if (n < 0 && e->variant == VAR_INDEP_BEKEN_PUSH) break;
         if (n <= 0) continue;
         if (push_only) {
             ok = octans_parse_rapoo_v2_push(buf, (size_t)n, out);
@@ -8056,6 +8179,13 @@ static int hid_query_tx_ctx(octans_hid_dev_t *dev,
            : (tx_mode == 3) ? octans_hid_write_output_intr_only(dev, req, req_len)
                             : octans_hid_write_output(dev, req, req_len);
     return rc == 0 && hid_read_matching_response(dev, tries, tms, min_len, parse, ctx, out);
+}
+
+static int atk_l1_identity(const uint8_t *b, size_t len, void *ctx, octans_proto_reading_t *out) {
+    int *zero = (int *)ctx;
+    if (!octans_proto_parse_atk_l1_model(b, len, zero)) return 0;
+    if (*zero) wcscpy(out->name, L"ATK ZERO");
+    return 1;
 }
 
 static int parse_atk_link(const uint8_t *buf, size_t len, void *ctx, octans_proto_reading_t *out) {
@@ -9179,6 +9309,27 @@ static int hecate_send_g5_max_wake(const octans_hid_info_t *info,
     return 0;
 }
 
+/* Synapse 的 AudioMxicDevice.sendCommand 在每次命令前先选择耳机，
+ * 等待 10 毫秒，再发送 PA 数据包。接收器自身回包使用不同的包头。
+ * 必须限制整个读取过程，连噪声帧也计入时限。 */
+static int mabel_query(octans_hid_dev_t *dev, uint8_t cmd, octans_proto_reading_t *out) {
+    uint8_t packet[64];
+    octans_proto_build_razer_race(0x0E, 8, razer_race_remote, packet);
+    if (octans_hid_write_output_intr_timed(dev, packet, 64, 80)) return 0;
+    Sleep(10);
+    octans_proto_build_mabel(cmd, packet);
+    if (octans_hid_write_output_intr_timed(dev, packet, 64, 80)) return 0;
+    uint64_t deadline = GetTickCount64() + 220;
+    for (int i = 0; i < 14; ++i) {
+        uint64_t now = GetTickCount64();
+        if (now >= deadline) break;
+        int n = octans_hid_read_input(dev, packet, sizeof(packet), (uint32_t)(deadline - now));
+        if (n <= 0) break;
+        if (octans_proto_parse_mabel(packet, (size_t)n, cmd, out)) return 1;
+    }
+    return 0;
+}
+
 static int run_feature_or_output_live(const proto_entry_t *e,
                                       const octans_hid_info_t *info,
                                       const octans_hid_info_t *all_ifaces,
@@ -9222,6 +9373,15 @@ static int run_feature_or_output_live(const proto_entry_t *e,
         } else if (e->variant == VAR_RAZER_KITTY_V3 &&
                    dev.input_len == 64u && dev.output_len == 64u && dev.feature_len == 9u && dev.can_read) {
             ok = query_razer_kitty_v3(&dev, out);
+        } else if (var == VAR_RAZER_MABEL && dev.can_read) {
+            if (mabel_query(&dev, 0x20, out)) {
+                if (out->offline) {
+                    ok = 1;
+                } else {
+                    (void)mabel_query(&dev, 0x2A, out);
+                    ok = mabel_query(&dev, 0x21, out);
+                }
+            }
         } else if (e->variant == VAR_RAZER_PA_HEADSET) {
             octans_proto_build_razer_pa(0xE1u, 0x02u, req); /* wake remote mode */
             octans_hid_write_output(&dev, req, 64u);
@@ -9246,6 +9406,9 @@ static int run_feature_or_output_live(const proto_entry_t *e,
                 }
             }
         }
+    } else if (var == VAR_INDEP_ZG4 && dev.can_read) {
+        octans_proto_build_zg4((uint8_t)(GetTickCount64() % 255u + 1u), req);
+        ok = hid_query_tx_ctx(&dev, 3, req, 64, 8, 200, -14, zg4_reply, req + 7, out);
     } else if (is_xvi_mouse(e->variant)) {
         if (dev.feature_len == 65u) {
             octans_proto_build_oyrein(e->flags & PROTO_F_WIRED, req);
@@ -9304,10 +9467,22 @@ static int run_feature_or_output_live(const proto_entry_t *e,
         }
     } else if (e->family == FAM_ATK_NORDIC) {
         if (e->variant == VAR_ATK_PHANTOM_8K && dev.input_len == 64u && dev.output_len == 64u && dev.can_read) {
-            octans_proto_build_atk_phantom(0x07u, req);
-            ok = hid_query_out_parse(&dev, req, 64u, 6, 150u, 8, octans_proto_parse_atk_phantom_battery, out);
-            if (ok) {
-                octans_proto_build_atk_phantom(0x0Fu, req);
+            int l1 = info->pid == 0x1155u;
+            int wired = info->pid == 0x1154u;
+            int zero = 0;
+            if (l1) {
+                octans_proto_build_zero(0x4A, 0, req);
+                (void)hid_query_tx_ctx(&dev, 3, req, 64, 6, 150, -13, atk_l1_identity, &zero, out);
+            }
+            /* L1 为共用接口。若配对对象不是 ZERO 或身份查询无响应，
+             * 保留原有的只读 07 查询和通用产品名称。 */
+            if (wired) octans_proto_build_zero(7, 1, req);
+            else octans_proto_build_atk_phantom(7, req);
+            ok = hid_query_out_parse(&dev, req, 64u, 6, 150u, l1 || wired ? -8 : 8,
+                                     octans_proto_parse_atk_phantom_battery, out);
+            if (ok && (!l1 || zero)) {
+                if (wired) octans_proto_build_zero(0x0F, 1, req);
+                else octans_proto_build_atk_phantom(0x0Fu, req);
                 (void)hid_query_tx_ctx(&dev, 2, req, 64u, 6, 120u, -8, wrap_plain_parse,
                                        (void *)octans_proto_parse_atk_phantom_charging, out);
             }
@@ -11686,6 +11861,12 @@ int octans_proto_query_iface_ex(const proto_entry_t *e,
     if (e->variant == VAR_RAZER_BARRACUDA_X_RACE) return 0;
     if (e->variant == VAR_KB_TOGAR_T9 && !octans_proto_matches_iface(e, info)) return 0;
     if (e->variant == VAR_KB_SEMICO_AA55 && !is_semico_aa55_iface(info)) return 0;
+    /* 用户规则和自动发现可能绕过正常协议表查找，仍需在这里复核接口门控。 */
+    if ((e->variant == VAR_INDEP_ZG4 || e->variant == VAR_RAZER_MABEL ||
+         (info->vid == 0x3654u && info->pid == 0x5055u) ||
+         (info->vid == 0x1532u && info->pid == 0x053Cu) ||
+         (info->vid == 0x373Bu && (info->pid == 0x1154u || info->pid == 0x1155u))) &&
+        !octans_proto_matches_iface(e, info)) return 0;
     if ((is_xvi_mouse(e->variant) || e->variant == VAR_SCYROX_CARD ||
          e->variant == VAR_INDEP_VGN_KC2 || (e->variant == VAR_INDEP_VGN_LDMS && info->pid == 0x1A29u) ||
          e->variant == VAR_ATK_COMPX_8K || e->variant == VAR_ATK_PHANTOM_8K ||
@@ -11720,7 +11901,7 @@ int octans_proto_query_iface_ex(const proto_entry_t *e,
 
     int rc = 0;
     if (e->family == FAM_RAZER90 && e->variant != VAR_RAZER_BSV2_2020 &&
-        e->variant != VAR_RAZER_PA_HEADSET && e->variant != VAR_RAZER_KITTY_V3) {
+        e->variant != VAR_RAZER_PA_HEADSET && e->variant != VAR_RAZER_MABEL && e->variant != VAR_RAZER_KITTY_V3) {
         rc = run_razer90_live(e->variant, e->flags & PROTO_F_WIRED, info, out);
     } else if (e->family == FAM_COMPX && e->tx == TX_FEATURE) {
         rc = run_compx_feature_live(e, info, ifaces, iface_count, out);

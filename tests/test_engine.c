@@ -2419,7 +2419,33 @@ static void test_new_vendor_protocols(void) {
     ASSERT_EQ_INT(OCTANS_PWR_FULL, r.power_state);
     ASSERT_EQ_INT(0, r.is_estimated);
 
-    /* Keep direct-percent decoding for other unknown Beken model IDs. */
+    /* #236 和 #226 均在 100% 时采集到 03 00 40 01 0A。 */
+    static const struct {
+        const wchar_t *product;
+        uint8_t model, header, value, expected;
+    } gm_cases[] = {
+        { L"GM3323D",     0, 0x40, 10, 100 },
+        { L"GM3324D Pro", 0, 0x40, 10, 100 },
+        { L"GM3323D",     0, 0x40,  1,  10 },
+        { L"GM3324D Pro", 0, 0x40,  9,  90 },
+        { L"GM3323D",     1, 0x40,  9,   9 },
+        { L"GM3323D",     0, 0x41,  9,   9 },
+        { L"GM3323D",     0, 0x40, 11,  11 },
+        { L"GM3323D Pro", 0, 0x40,  9,   9 },
+        { L"2.4G Wireless Device", 0, 0x40, 9, 9 },
+    };
+    for (size_t i = 0; i < sizeof(gm_cases) / sizeof(gm_cases[0]); ++i) {
+        const uint8_t frame[] = { 3, gm_cases[i].model, gm_cases[i].header, 1, gm_cases[i].value };
+        octans_reading_init(&r);
+        r.vid = 0x1D57u; r.pid = 0xFA60u; r.conn = OCTANS_CONN_DONGLE_24G;
+        wcscpy(r.name, gm_cases[i].product);
+        ASSERT_TRUE(octans_proto_parse_beken_push(frame, sizeof(frame), &r));
+        ASSERT_EQ_INT(gm_cases[i].expected, r.battery_percent);
+        ASSERT_EQ_INT(gm_cases[i].expected != gm_cases[i].value, r.is_estimated);
+        ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, r.power_state);
+    }
+
+    /* 其他未知 Beken 型号仍按直接百分比解码。 */
     const uint8_t other_9[5] = {0x03, 0x77, 0x40, 0x01, 0x09};
     octans_reading_init(&r);
     r.vid = 0x1D57u; r.pid = 0xFA60u; r.conn = OCTANS_CONN_DONGLE_24G;
@@ -3924,8 +3950,8 @@ static void test_tier2_70plus_brands(void) {
     ASSERT_EQ_INT(2, octans_proto_parse_gamesir_n2l(gs_n2l, sizeof(gs_n2l), &r));
     ASSERT_TRUE(r.valid && !r.asleep && r.battery_percent == -1);
     ASSERT_EQ_INT(OCTANS_PWR_CHARGING, r.power_state);
-    /* #224: a charge-only reply must also survive a real merge and export,
-     * including recovery from a missed poll with a cached percentage. */
+    /* #224：仅充电状态的回包还必须经过真实合并与导出，
+     * 包括漏过一次轮询后从缓存百分比恢复的情况。 */
     octans_merge_state_t nova = {0};
     octans_device_view_t pad[2];
     r.vid = 0x3537; r.pid = 0x1098; r.kind = OCTANS_DEV_GAMEPAD;
@@ -3948,9 +3974,24 @@ static void test_tier2_70plus_brands(void) {
     ASSERT_EQ_INT(75, r.battery_percent);
     ASSERT_EQ_INT(OCTANS_PWR_CHARGING, r.power_state);
     octans_reading_init(&r);
-    gs_n2l[19] = 73; /* #224 baseline, independent poll. */
+    gs_n2l[19] = 73; /* #224 基线：独立轮询。 */
     ASSERT_EQ_INT(1, octans_proto_parse_gamesir_n2l(gs_n2l, sizeof(gs_n2l), &r));
     ASSERT_TRUE(r.valid && r.battery_percent == 73 && r.power_state != OCTANS_PWR_CHARGING);
+    /* #224 后续：连续三次仅充电状态采样，然后拔下充电线。
+     * 轮询之间不得残留充电标记或错误进入休眠。 */
+    const uint8_t cycle[] = {58, 255, 255, 255, 63};
+    for (size_t i = 0; i < sizeof(cycle); ++i) {
+        octans_proto_reading_t sample = prior;
+        sample.valid = 0;
+        sample.battery_percent = -1;
+        gs_n2l[19] = cycle[i];
+        int charging = cycle[i] == 255;
+        ASSERT_EQ_INT(charging ? 2 : 1, octans_proto_parse_gamesir_n2l(gs_n2l, 65, &sample));
+        octans_merge_apply(&nova, &sample, 1, 46000ULL + i * 15000ULL);
+        ASSERT_EQ_INT(1, octans_merge_export(&nova, pad, 2));
+        ASSERT_EQ_INT(charging ? OCTANS_PWR_CHARGING : OCTANS_PWR_UNKNOWN, pad[0].power_state);
+        ASSERT_EQ_INT(charging ? -1 : cycle[i], pad[0].battery_percent);
+    }
     octans_reading_init(&r);
     gs_n2l[19] = 101;
     ASSERT_TRUE(!octans_proto_parse_gamesir_n2l(gs_n2l, 65, &r));
@@ -7661,6 +7702,206 @@ static void test_sony_h9(void) {
     ASSERT_EQ_INT(-1, octans_h9_connected(link, sizeof(link)));
 }
 
+static void check_mouse_pair(octans_proto_reading_t radio, octans_proto_reading_t wired, int level) {
+    strcpy(radio.stable_id, "radio");
+    strcpy(wired.stable_id, "cable");
+    for (int reverse = 0; reverse < 2; ++reverse) {
+        octans_merge_state_t state;
+        octans_merge_init(&state);
+        octans_proto_reading_t pair[2] = {reverse ? wired : radio, reverse ? radio : wired};
+        octans_device_view_t views[2];
+        octans_merge_apply(&state, pair, 2, 1000);
+        ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+        ASSERT_EQ_INT(OCTANS_CONN_DONGLE_24G, views[0].conn);
+        ASSERT_EQ_INT(radio.pid, views[0].pid);
+        ASSERT_EQ_INT(OCTANS_PWR_CHARGING, views[0].power_state);
+        ASSERT_EQ_INT(level, views[0].battery_percent);
+        octans_merge_apply(&state, &wired, 1, 2000);
+        ASSERT_EQ_INT(1, octans_merge_export(&state, views, 2));
+        ASSERT_EQ_INT(OCTANS_CONN_WIRED, views[0].conn);
+        ASSERT_EQ_INT(wired.battery_percent, views[0].battery_percent);
+    }
+}
+
+static const proto_entry_t *unique_protocol_entry(const octans_hid_info_t *info) {
+    const proto_entry_t *found = NULL;
+    for (size_t i = 0; i < g_protocols_count; ++i) {
+        if (!octans_proto_matches_iface(&g_protocols[i], info)) continue;
+        ASSERT_TRUE(!found);
+        found = &g_protocols[i];
+    }
+    return found;
+}
+
+static void test_g3_pro(void) {
+    octans_hid_info_t info = {0};
+    info.vid = 0x1D57; info.pid = 0xFA60; info.usage_page = 10; info.interface_num = 2;
+    info.input_len = 5;
+    wcscpy(info.product, L"2.4G Wireless Device");
+    octans_proto_reading_t radio, cable;
+    const proto_entry_t *entry = unique_protocol_entry(&info);
+    ASSERT_TRUE(entry != NULL);
+    if (!entry) return;
+    octans_proto_init_reading_from_entry(entry, &info, &radio);
+    uint8_t frame[] = {3, 14, 64, 1, 9};
+    ASSERT_TRUE(octans_proto_parse_beken_push(frame, 5, &radio));
+    ASSERT_EQ_INT(9, radio.battery_percent);
+    ASSERT_EQ_INT(0, wcscmp(radio.name, L"Attack Shark G3 Pro"));
+    info.pid = 0x212C;
+    wcscpy(info.product, L"G3PRO Mouse");
+    entry = unique_protocol_entry(&info);
+    ASSERT_TRUE(entry != NULL);
+    if (!entry) return;
+    octans_proto_init_reading_from_entry(entry, &info, &cable);
+    frame[3] = 3; frame[4] = 77;
+    ASSERT_TRUE(octans_proto_parse_beken_push(frame, 5, &cable));
+    ASSERT_EQ_INT(-1, cable.battery_percent);
+    check_mouse_pair(radio, cable, 9);
+    radio.cached_reading = 1;
+    check_mouse_pair(radio, cable, -1);
+    frame[3] = 2;
+    ASSERT_TRUE(octans_proto_parse_beken_push(frame, 5, &cable));
+    ASSERT_EQ_INT(OCTANS_PWR_FULL, cable.power_state);
+    ASSERT_EQ_INT(100, cable.battery_percent);
+    frame[1] = 0x55;
+    ASSERT_TRUE(!octans_proto_parse_beken_push(frame, 5, &cable));
+    info.is_bluetooth = 1;
+    ASSERT_TRUE(!unique_protocol_entry(&info));
+    info.is_bluetooth = 0; info.input_len = 8;
+    ASSERT_TRUE(!unique_protocol_entry(&info));
+}
+
+static void test_zg4_and_barracuda(void) {
+    octans_hid_info_t info = {0};
+    info.vid = 0x3654; info.pid = 0x5055; info.usage_page = 0xFF05; info.usage = 1;
+    info.interface_num = 4; info.input_len = info.output_len = 64;
+    wcscpy(info.product, L"ZhuAudio ZG4");
+    ASSERT_EQ_INT(VAR_INDEP_ZG4, first_matching_variant_info(&info));
+    info.usage_page = 0xFF02; info.usage = 2;
+    ASSERT_TRUE(!unique_protocol_entry(&info));
+    info.interface_num = 3;
+    ASSERT_TRUE(!unique_protocol_entry(&info));
+    uint8_t req[64];
+    octans_proto_build_zg4(8, req);
+    const uint8_t get7[64] = {0xCD,0xEE,128,0,6,0,255,8,2,254,7,170};
+    ASSERT_TRUE(!memcmp(req, get7, 64));
+    octans_proto_reading_t r = {0};
+    uint8_t zg[64] = {0xCE,0xEA,128,0,8,0,255,8,4,7,100,0,0,170};
+    ASSERT_TRUE(octans_proto_parse_zg4(zg, 64, 8, &r));
+    ASSERT_EQ_INT(100, r.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, r.power_state);
+    zg[10] = 0x80 | 73;
+    ASSERT_TRUE(octans_proto_parse_zg4(zg, 64, 8, &r));
+    ASSERT_EQ_INT(73, r.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, r.power_state);
+    ASSERT_TRUE(!octans_proto_parse_zg4(zg, 64, 9, &r));
+    ASSERT_TRUE(!octans_proto_parse_zg4(zg, 13, 8, &r));
+    zg[10] = 0xFF;
+    ASSERT_TRUE(!octans_proto_parse_zg4(zg, 64, 8, &r));
+    zg[10] = 50; zg[9] = 0xFC;
+    ASSERT_TRUE(!octans_proto_parse_zg4(zg, 64, 8, &r));
+    zg[9] = 7; zg[13] = 0;
+    ASSERT_TRUE(!octans_proto_parse_zg4(zg, 64, 8, &r));
+
+    info.vid = 0x1532; info.pid = 0x053C; info.usage_page = 0xFF00; info.usage = 0;
+    wcscpy(info.product, L"Razer Barracuda 2.4");
+    ASSERT_EQ_INT(VAR_RAZER_MABEL, first_matching_variant_info(&info));
+    info.is_system_exclusive = 1;
+    ASSERT_TRUE(!unique_protocol_entry(&info));
+    info.is_system_exclusive = 0; info.usage = 1;
+    ASSERT_TRUE(!unique_protocol_entry(&info));
+    octans_proto_build_mabel(33, req);
+    const uint8_t battery[64] = {1,128,8,'P','A',8,8,3,33};
+    ASSERT_TRUE(!memcmp(req, battery, 64));
+    /* #231：141000 至 141063 毫秒的最终轮询序列，
+     * 包含交错出现的远端选择确认；此前轮询曾报告 97%。 */
+    uint8_t link[64] = {1,128,14,'P','I',8,0xD3,0x20,0x85,0,0,4,0,32,1,1,1};
+    uint8_t charge[64] = {1,128,14,'P','I',8,0xD4,0x3C,0x85,0,0,4,0,42,1,1,0};
+    uint8_t pi[64] = {1,128,14,'P','I',8,0xD5,0x58,0x85,0,0,4,0,33,1,1,98};
+    const uint8_t ack[64] = {1,128,13,'P','I',1,192,0xB1,0x74,1,0,3,0,14,136,0};
+    octans_reading_init(&r);
+    ASSERT_TRUE(octans_proto_parse_mabel(link, 64, 32, &r));
+    ASSERT_TRUE(r.link_online && !r.offline && !r.valid);
+    ASSERT_TRUE(!octans_proto_parse_mabel(ack, 64, 42, &r));
+    ASSERT_TRUE(octans_proto_parse_mabel(charge, 64, 42, &r));
+    ASSERT_TRUE(!r.valid);
+    ASSERT_TRUE(octans_proto_parse_mabel(pi, 64, 33, &r));
+    ASSERT_EQ_INT(98, r.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, r.power_state);
+    charge[14] = 2; charge[16] = 1;
+    ASSERT_TRUE(!octans_proto_parse_mabel(charge, 64, 42, &r));
+    charge[14] = 1;
+    ASSERT_TRUE(octans_proto_parse_mabel(charge, 64, 42, &r));
+    pi[16] = 97;
+    ASSERT_TRUE(octans_proto_parse_mabel(pi, 64, 33, &r));
+    ASSERT_EQ_INT(97, r.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, r.power_state);
+    ASSERT_TRUE(!octans_proto_parse_mabel(pi, 64, 42, &r));
+    ASSERT_TRUE(!octans_proto_parse_mabel(pi, 16, 33, &r));
+    pi[16] = 101;
+    ASSERT_TRUE(!octans_proto_parse_mabel(pi, 64, 33, &r));
+    pi[16] = 97; pi[11] = 3;
+    ASSERT_TRUE(!octans_proto_parse_mabel(pi, 64, 33, &r));
+    pi[11] = 4; pi[0] = 2;
+    ASSERT_TRUE(!octans_proto_parse_mabel(pi, 64, 33, &r));
+    link[16] = 0;
+    ASSERT_TRUE(octans_proto_parse_mabel(link, 64, 32, &r));
+    ASSERT_TRUE(r.offline && !r.valid && !r.link_online);
+    ASSERT_EQ_INT(OCTANS_PWR_OFFLINE, r.power_state);
+    pi[0] = 1;
+    ASSERT_TRUE(!octans_proto_parse_mabel(pi, 64, 33, &r));
+}
+
+static void test_zero(void) {
+    octans_hid_info_t info = {0};
+    info.vid = 0x373B; info.pid = 0x1155; info.usage_page = 0xFF05; info.usage = 1;
+    info.interface_num = 3; info.input_len = info.output_len = 64;
+    const proto_entry_t *entry = unique_protocol_entry(&info);
+    ASSERT_TRUE(entry != NULL);
+    if (!entry) return;
+    octans_proto_reading_t radio, wired;
+    octans_proto_init_reading_from_entry(entry, &info, &radio);
+    uint8_t req[64];
+    octans_proto_build_zero(0x4A, 0, req);
+    const uint8_t identify[64] = {8,0xCB,0x72,8,0,1,0x4A,6};
+    ASSERT_TRUE(!memcmp(req, identify, 64));
+    uint8_t model[64] = {8,0x72,0,8,0,0x4A,6,0,1,1};
+    ASSERT_TRUE(!wcscmp(radio.name, L"ATK 8K L1"));
+    int zero = 0;
+    model[9] = 8;
+    ASSERT_TRUE(octans_proto_parse_atk_l1_model(model, 64, &zero));
+    ASSERT_TRUE(!zero);
+    model[9] = 1; model[2] = 2;
+    ASSERT_TRUE(!octans_proto_parse_atk_l1_model(model, 64, &zero));
+    ASSERT_TRUE(!zero);
+    model[2] = 0;
+    ASSERT_TRUE(octans_proto_parse_atk_l1_model(model, 64, &zero));
+    ASSERT_TRUE(zero);
+    wcscpy(radio.name, L"ATK ZERO");
+    uint8_t batt[64] = {8,0x72,0,3,0,7,1,0};
+    ASSERT_TRUE(!octans_proto_parse_atk_phantom_battery(batt, 64, &radio));
+    batt[7] = 87;
+    ASSERT_TRUE(octans_proto_parse_atk_phantom_battery(batt, 64, &radio));
+    ASSERT_EQ_INT(87, radio.battery_percent);
+    info.pid = 0x1154;
+    entry = unique_protocol_entry(&info);
+    ASSERT_TRUE(entry != NULL);
+    if (!entry) return;
+    octans_proto_init_reading_from_entry(entry, &info, &wired);
+    octans_proto_build_zero(7, 1, req);
+    ASSERT_EQ_INT(0, req[5]);
+    ASSERT_EQ_INT(0x7C, req[1]);
+    batt[3] = 0x3A; batt[7] = 100;
+    ASSERT_TRUE(octans_proto_parse_atk_phantom_battery(batt, 64, &wired));
+    batt[5] = 15; batt[7] = 1;
+    ASSERT_TRUE(octans_proto_parse_atk_phantom_charging(batt, 64, &wired));
+    check_mouse_pair(radio, wired, 100);
+    info.interface_num = 2;
+    ASSERT_TRUE(!unique_protocol_entry(&info));
+    info.interface_num = 3; info.is_bluetooth = 1;
+    ASSERT_TRUE(!unique_protocol_entry(&info));
+}
+
 static void test_atk_phantom_8k(void) {
     octans_hid_info_t info = {0};
     info.vid = 0x373Bu;
@@ -8683,7 +8924,7 @@ static void test_razer_sleep_debounce(void) {
     ASSERT_EQ_INT(1, (int)octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
     ASSERT_EQ_INT(OCTANS_PWR_SLEEPING, views[0].power_state);
 
-    /* #107: long polling must not treat one timeout as a confirmed sleep. */
+    /* #107：长轮询间隔下，不能把一次超时直接认定为已休眠。 */
     octans_merge_apply(&m, &active, 1u, 150000ULL);
     octans_merge_apply(&m, NULL, 0u, 210000ULL);
     ASSERT_EQ_INT(1, octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
@@ -8692,7 +8933,7 @@ static void test_razer_sleep_debounce(void) {
     ASSERT_EQ_INT(1, octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
     ASSERT_EQ_INT(OCTANS_PWR_SLEEPING, views[0].power_state);
 
-    /* Explicit offline transitions immediately even within 45s. */
+    /* 显式离线状态即使在 45 秒内也会立即转换。 */
     octans_merge_apply(&m, &active, 1u, 160000ULL);
     octans_proto_reading_t offline = active;
     offline.valid = 0;
@@ -8702,6 +8943,41 @@ static void test_razer_sleep_debounce(void) {
     octans_merge_apply(&m, &offline, 1u, 175000ULL);
     ASSERT_EQ_INT(1, (int)octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
     ASSERT_EQ_INT(OCTANS_PWR_OFFLINE, views[0].power_state);
+
+    /* #107：30 秒间隔下连续两次结果不明确后，由新读数或第三次落空决定状态。
+     * 落空不得推进采样时间戳，也不得掩盖显式断连。 */
+    active.battery_percent = 48;
+    octans_merge_apply(&m, &active, 1u, 300000ULL);
+    octans_merge_apply(&m, &asleep, 1u, 330000ULL);
+    octans_merge_apply(&m, NULL, 0u, 361000ULL);
+    ASSERT_EQ_INT(1, octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, views[0].power_state);
+    ASSERT_EQ_INT(48, views[0].battery_percent);
+    ASSERT_TRUE(views[0].updated_ms == 300000ULL);
+    active.battery_percent = 47;
+    octans_merge_apply(&m, &active, 1u, 390000ULL);
+    octans_merge_apply(&m, NULL, 0u, 420000ULL);
+    octans_merge_apply(&m, &asleep, 1u, 450000ULL);
+    ASSERT_EQ_INT(1, octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, views[0].power_state);
+    ASSERT_EQ_INT(47, views[0].battery_percent);
+    octans_merge_apply(&m, NULL, 0u, 480000ULL);
+    ASSERT_EQ_INT(1, octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
+    ASSERT_EQ_INT(OCTANS_PWR_SLEEPING, views[0].power_state);
+    octans_merge_apply(&m, &active, 1u, 510000ULL);
+    octans_merge_apply(&m, &asleep, 1u, 540000ULL);
+    octans_merge_apply(&m, &offline, 1u, 570000ULL);
+    ASSERT_EQ_INT(1, octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
+    ASSERT_EQ_INT(OCTANS_PWR_OFFLINE, views[0].power_state);
+
+    /* 其他接收器仍沿用原有的 45 秒时限。 */
+    octans_merge_init(&m);
+    active.pid = 0x00ABu;
+    octans_merge_apply(&m, &active, 1u, 600000ULL);
+    octans_merge_apply(&m, NULL, 0u, 630000ULL);
+    octans_merge_apply(&m, NULL, 0u, 660000ULL);
+    ASSERT_EQ_INT(1, octans_merge_export(&m, views, OCTANS_MAX_DEVICES));
+    ASSERT_EQ_INT(OCTANS_PWR_SLEEPING, views[0].power_state);
 }
 
 static void test_duplicate_same_model_dongles_merge(void) {
@@ -15210,6 +15486,9 @@ int main(void) {
     test_togar_t9_wired();
     test_hp_e1lv_24g();
     test_sony_h9();
+    test_g3_pro();
+    test_zg4_and_barracuda();
+    test_zero();
     test_atk_phantom_8k();
     test_aula_kunlun_x5_ultra();
     test_cherry_mw5500();

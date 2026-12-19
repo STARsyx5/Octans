@@ -732,26 +732,67 @@ static UiState::DeviceAlertLatch *FindOrCreateAlertLatch(const char *device_id) 
     if (g_state.alert_latch_count < MAX_DEVICES) {
         slot = g_state.alert_latch_count++;
     } else {
+        /* 仅可替换已经离开的设备；新设备不得挤占仍在组装批次中的其他成员。 */
         for (size_t i = 0; i < MAX_DEVICES; ++i) {
-            if (!g_state.alert_latches[i].alerted) { slot = i; break; }
+            size_t d = 0;
+            while (d < g_state.device_count &&
+                   strcmp(g_state.alert_latches[i].id, g_state.devices[d].id)) ++d;
+            if (d == g_state.device_count) { slot = i; break; }
         }
-        if (slot == MAX_DEVICES) slot = 0;
+        if (slot == MAX_DEVICES) return nullptr;
     }
     strncpy(g_state.alert_latches[slot].id, device_id, 63);
     g_state.alert_latches[slot].id[63] = '\0';
-    g_state.alert_latches[slot].alerted = false;
+    g_state.alert_latches[slot].delivery = {};
     return &g_state.alert_latches[slot];
 }
 
-static void CommitDisplayedLowBatteryAlerts(const TrayNotificationBatch &batch, void *) {
-    /* 批次创建时已确认这些设备满足告警条件；展示期间快照变化不得改写该事实。 */
+static uint64_t alert_request_id;
+
+static bool DeviceAlertCycleActive(const char *device_id) {
+    if (!device_id || !device_id[0]) return false;
+    for (size_t i = 0; i < g_state.device_count && i < MAX_DEVICES; ++i) {
+        const octans_device_view_t &d = g_state.devices[i];
+        if (strcmp(d.id, device_id) != 0 || d.cached_at_s || d.cached_reading) continue;
+        if (!IsDeviceAlertEnabled(g_state, d.id)) return false;
+        return d.power_state == OCTANS_PWR_DISCHARGING &&
+               d.battery_percent >= 0 && d.battery_percent <= GetDeviceAlertThreshold(g_state, d.id);
+    }
+    return false;
+}
+
+static void SubmitBatteryAlertAttempt(const TrayNotificationBatch &batch, uint64_t request_id) {
     for (size_t i = 0; i < batch.count && i < MAX_DEVICES; ++i) {
         auto *latch = FindOrCreateAlertLatch(batch.ids[i]);
-        if (latch) latch->alerted = true;
+        if (!latch) continue;
+        /* 托盘内部每次重试也计入预算；仅新建、恢复或用户修改设置时重置。 */
+        latch->delivery.Submit(request_id, GetTickCount64());
+    }
+}
+
+static bool RetryBatteryAlertAllowed(const TrayNotificationBatch &batch, uint64_t request_id) {
+    for (size_t i = 0; i < batch.count && i < MAX_DEVICES; ++i) {
+        auto *latch = FindOrCreateAlertLatch(batch.ids[i]);
+        if (!latch || latch->delivery.request != request_id) return false;
+        if (!DeviceAlertCycleActive(batch.ids[i])) return false;
+        if (latch->delivery.attempts >= 3u) return false;
+    }
+    return true;
+}
+
+static void CommitDisplayedLowBatteryAlerts(const TrayNotificationBatch &batch,
+                                             uint64_t request_id, void *) {
+    /* 批次和请求身份在创建时已冻结；展示期间快照变化不得改写该事实。
+     * 只有仍属于本次请求且低电量周期未结束的设备才锁存。 */
+    for (size_t i = 0; i < batch.count && i < MAX_DEVICES; ++i) {
+        auto *latch = FindOrCreateAlertLatch(batch.ids[i]);
+        if (!latch || latch->delivery.request != request_id) continue;
+        if (DeviceAlertCycleActive(batch.ids[i])) latch->delivery.Displayed(request_id);
     }
 }
 
 static void EvaluateLowBatteryAlerts() {
+    const uint64_t now = GetTickCount64();
     size_t trig[MAX_DEVICES];
     size_t trig_n = 0;
 
@@ -764,7 +805,7 @@ static void EvaluateLowBatteryAlerts() {
         bool en = IsDeviceAlertEnabled(g_state, d.id);
         int thr = GetDeviceAlertThreshold(g_state, d.id);
         if (!en) {
-            latch->alerted = false;
+            latch->delivery = {};
             continue;
         }
 
@@ -774,21 +815,21 @@ static void EvaluateLowBatteryAlerts() {
         if (d.power_state == OCTANS_PWR_CHARGING ||
             d.power_state == OCTANS_PWR_FULL ||
             (d.battery_percent >= reset_pct)) {
-            latch->alerted = false;
+            latch->delivery = {};
             continue;
         }
 
         if (d.power_state == OCTANS_PWR_DISCHARGING &&
             d.battery_percent >= 0 &&
             d.battery_percent <= thr &&
-            !latch->alerted) {
+            latch->delivery.Ready(now)) {
             trig[trig_n++] = i;
         }
     }
 
     if (trig_n == 0 || TrayHasPendingBalloon()) return;
 
-    /* \u8bf7\u6c42\u88ab\u63a5\u53d7\u4ec5\u8868\u793a\u8fdb\u5165\u5f85\u5c55\u793a\u72b6\u6001\uff1b\u771f\u6b63\u6536\u5230 NIN_BALLOONSHOW \u540e\u624d\u9501\u5b58\u3002 */
+    /* 请求被接受仅表示进入待展示状态；真正收到 NIN_BALLOONSHOW 后才锁存。 */
     wchar_t body[256] = {};
     TrayNotificationBatch batch = {};
     if (trig_n == 1) {
@@ -826,7 +867,10 @@ static void EvaluateLowBatteryAlerts() {
         body[255] = L'\0';
     }
     const wchar_t *title = trig_n == 1 ? Tr(STR_LOW_BAT_TITLE) : Tr(STR_LOW_BAT_TITLE_MULTI);
-    TrayShowWarningBalloon(batch, title, body, CommitDisplayedLowBatteryAlerts, nullptr);
+    const uint64_t request = ++alert_request_id;
+    /* 每次请求的尝试由托盘在发出 Shell 调用前计入；重试不能绕过设备预算。 */
+    TrayShowWarningBalloon(batch, title, body, SubmitBatteryAlertAttempt,
+                           CommitDisplayedLowBatteryAlerts, RetryBatteryAlertAllowed, request);
 }
 
 size_t CountActivePinnedDevices(const UiState &st) {
@@ -837,33 +881,6 @@ size_t CountActivePinnedDevices(const UiState &st) {
         }
     }
     return n;
-}
-
-int SelectFallbackTrayDeviceIndex(const octans_device_view_t *devices, size_t count) {
-    if (!devices || count == 0) return -1;
-
-    /* 1. Lowest-battery active low-battery device (attention priority) */
-    int low_idx = -1;
-    int low_pct = 101;
-    for (size_t i = 0; i < count; ++i) {
-        if (devices[i].power_state == OCTANS_PWR_OFFLINE) continue;
-        bool is_low = devices[i].is_low_battery ||
-                      (devices[i].battery_percent >= 0 && devices[i].battery_percent <= 10);
-        if (is_low && devices[i].battery_percent >= 0 && devices[i].battery_percent < low_pct) {
-            low_pct = devices[i].battery_percent;
-            low_idx = static_cast<int>(i);
-        }
-    }
-    if (low_idx >= 0) return low_idx;
-
-    /* 2. First active non-offline device */
-    for (size_t i = 0; i < count; ++i) {
-        if (devices[i].power_state != OCTANS_PWR_OFFLINE) {
-            return static_cast<int>(i);
-        }
-    }
-
-    return 0;
 }
 
 void SyncDisplayScope() {
@@ -1414,9 +1431,11 @@ void ActionSetDeviceAlert(const char *device_id, bool enabled, int threshold) {
         g_state.alert_configs[slot].threshold = static_cast<uint8_t>(threshold);
     }
 
-    /* 修改开关或阈值都重新评估；显式配置操作应允许在仍低电量时重新提醒。 */
+    /* 修改开关或阈值都重新评估；显式配置操作应允许在仍低电量时重新提醒。
+     * 非默认阈值即使关闭也保留配置，因此两种情况都重置尝试预算并取消旧请求。 */
     auto *latch = FindOrCreateAlertLatch(device_id);
-    if (latch) latch->alerted = false;
+    if (latch) latch->delivery = {};
+    TrayCancelPendingBalloon();
 
     if (g_state.demo_hooks.on_action == nullptr) {
         wchar_t dir[MAX_PATH] = {};
@@ -2070,42 +2089,11 @@ static void SelectBatteryIcon(int x, int y, UINT uid, const char *device_id) {
     MaybeAutoRefreshEmptyPanelOnShow(visible);
 }
 
-static void OpenBalloonTarget(UINT tray_uid, const TrayDeferredBalloonClick &click, bool was_visible) {
-    if (TrayIsNotificationUid(tray_uid)) {
-        int idx = -1;
-        if (click.device_id[0]) {
-            /* 快照身份优先；即使设备列表已变化，也不能误打开另一台低电量设备。 */
-            for (size_t i = 0; i < g_state.device_count; ++i) {
-                if (strcmp(g_state.devices[i].id, click.device_id) == 0) {
-                    idx = static_cast<int>(i);
-                    break;
-                }
-            }
-        } else {
-            idx = SelectFallbackTrayDeviceIndex(g_state.devices, g_state.device_count);
-        }
-        const char *device_id = click.device_id[0] ? click.device_id : (idx >= 0 ? g_state.devices[idx].id : nullptr);
-        POINT anchor = {};
-        if (!TrayGetTaskbarAnchorPoint(&anchor)) GetCursorPos(&anchor);
-        PanelShow(anchor.x, anchor.y, false, 0, device_id);
-    } else {
-        const int slot_idx = TrayFindDeviceIndexForUid(tray_uid);
-        UINT target_uid = tray_uid;
-        if (click.device_id[0] &&
-            (slot_idx < 0 || strcmp(g_state.devices[slot_idx].id, click.device_id) != 0)) {
-            /* 通知发送后槽位可能已被活动设备跟随替换；用快照身份保持目标正确，
-             * 同时避免继续锚定到另一台设备的可见图标。 */
-            target_uid = 0;
-        }
-        const char *device_id = target_uid == 0 ? click.device_id : nullptr;
-        POINT anchor = {};
-        if (target_uid != 0) {
-            anchor = TrayGetAnchorPoint(target_uid);
-        } else if (!TrayGetTaskbarAnchorPoint(&anchor)) {
-            GetCursorPos(&anchor);
-        }
-        PanelShow(anchor.x, anchor.y, false, target_uid, device_id);
-    }
+static void OpenBalloonTarget(const TrayDeferredBalloonClick &click, bool was_visible) {
+    /* 通知载体不占用可见槽位，始终按冻结快照定位设备，避免打开另一台设备。 */
+    POINT anchor = {};
+    if (!TrayGetTaskbarAnchorPoint(&anchor)) GetCursorPos(&anchor);
+    PanelShow(anchor.x, anchor.y, false, 0, click.device_id);
     MaybeAutoRefreshEmptyPanelOnShow(was_visible);
 }
 
@@ -2210,7 +2198,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!TrayConsumeDeferredBalloonClick(&click)) return 0;
             const bool was_vis = PanelIsVisible();
             TrayFinishBalloonClick(click);
-            OpenBalloonTarget(click.tray_uid, click, was_vis);
+            OpenBalloonTarget(click, was_vis);
             return 0;
         }
 
@@ -2247,13 +2235,30 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_APP_ALERT_CALLBACK: {
+            /* wParam 是完整请求 UID；旧请求的延迟回调不能命中新通知。 */
+            if (!wp) return 0;
+            const UINT uid = static_cast<UINT>(wp);
+            const UINT event = static_cast<UINT>(lp);
+            TrayOnBalloonEvent(uid, event);
+            if (event == NIN_BALLOONUSERCLICK) {
+                TrayDeferredBalloonClick click = {};
+                if (!TrayGetPendingBalloonClick(uid, &click)) return 0;
+                /* Shell 可在 NIM_MODIFY 内同步派发点击；先冻结身份，再等请求返回后处理。 */
+                if (TrayIsBalloonRequestInProgress()) {
+                    TrayDeferBalloonClick(click);
+                    return 0;
+                }
+                const bool was_vis = PanelIsVisible();
+                TrayFinishBalloonClick(click);
+                OpenBalloonTarget(click, was_vis);
+            }
+            return 0;
+        }
+
         case WM_APP_TRAY_CALLBACK: {
             UINT ev = LOWORD(lp);
             UINT clicked_uid = HIWORD(lp);
-            if (ev == NIN_BALLOONSHOW || ev == NIN_BALLOONHIDE ||
-                ev == NIN_BALLOONTIMEOUT || ev == NIN_BALLOONUSERCLICK) {
-                TrayOnBalloonEvent(clicked_uid, ev);
-            }
             if (ev == WM_MOUSEMOVE || ev == NIN_POPUPOPEN) {
                 WatchTrayPress(clicked_uid);
                 return 0;
@@ -2272,18 +2277,9 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (ev == NIN_BALLOONUSERCLICK) {
-                /* Shell 可在 NIM_MODIFY 内同步派发点击；先冻结身份，再等请求返回后处理。 */
-                if (TrayIsBalloonRequestInProgress()) {
-                    TrayDeferredBalloonClick click = {};
-                    TrayGetPendingBalloonClick(clicked_uid, &click);
-                    TrayDeferBalloonClick(click);
-                    return 0;
-                }
-                TrayDeferredBalloonClick click = {};
-                TrayGetPendingBalloonClick(clicked_uid, &click);
-                const bool was_vis = PanelIsVisible();
-                TrayFinishBalloonClick(click);
-                OpenBalloonTarget(clicked_uid, click, was_vis);
+                /* 可见图标本身不承载通知；点击仍按普通设备图标处理。 */
+                POINT point = TrayGetAnchorPoint(clicked_uid);
+                SelectBatteryIcon(point.x, point.y, clicked_uid, nullptr);
                 return 0;
             }
             if (ev == WM_CONTEXTMENU) {

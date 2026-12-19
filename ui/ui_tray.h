@@ -40,19 +40,22 @@ void TrayReleaseRenderCache();
 // Tray icons and taskbar surfaces are drawn on the same UI thread.
 HRESULT CreateTrayRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES &props, ID2D1DCRenderTarget **out);
 
-/* 通知专用隐藏载体的回调 ID，不属于任何可见设备槽位。 */
-bool TrayIsNotificationUid(UINT tray_uid);
-
 /* 一次通知实际涉及的设备；由通知状态机持有，重试不会读取外部可变批次。 */
 struct TrayNotificationBatch {
     char ids[MAX_DEVICES][64] = {};
     size_t count = 0;
 };
 
+/* 每次 Shell 请求增加一次尝试；是否已展示由提交回调单独确认。 */
+typedef void (*TrayBalloonAttemptFn)(const TrayNotificationBatch &batch, uint64_t request_id);
 /* 气球展示后提交锁存；仅 Shell 接受请求时返回 true，调用方不得据此锁存。 */
-typedef void (*TrayBalloonCommitFn)(const TrayNotificationBatch &batch, void *userdata);
+typedef void (*TrayBalloonCommitFn)(const TrayNotificationBatch &batch, uint64_t request_id, void *userdata);
+/* 在发出重试前重新核验；返回 false 时取消本次通知。 */
+typedef bool (*TrayBalloonRetryAllowedFn)(const TrayNotificationBatch &batch, uint64_t request_id);
 bool TrayShowWarningBalloon(const TrayNotificationBatch &batch, const wchar_t *title, const wchar_t *body,
-                            TrayBalloonCommitFn commit, void *userdata, unsigned attempts = 1);
+                            TrayBalloonAttemptFn attempt, TrayBalloonCommitFn commit,
+                            TrayBalloonRetryAllowedFn retry_allowed, uint64_t commit_request,
+                            unsigned attempts = 1);
 bool TrayHasPendingBalloon();
 void TrayCancelPendingBalloon();
 bool TrayGetPendingBalloonClick(UINT tray_uid, TrayDeferredBalloonClick *out);
@@ -62,6 +65,7 @@ bool TrayIsBalloonRequestInProgress();
 void TrayDeferBalloonClick(const TrayDeferredBalloonClick &click);
 bool TrayConsumeDeferredBalloonClick(TrayDeferredBalloonClick *out);
 void TrayFinishBalloonClick(const TrayDeferredBalloonClick &click);
+/* 仅处理当前请求的回调；每次尝试使用独立 UID，过期回调不得命中后续请求。 */
 void TrayOnBalloonEvent(UINT tray_uid, UINT event);
 
 } /* namespace octans_ui */

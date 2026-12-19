@@ -17,6 +17,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 
+#include "ui_alert.h"
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -37,6 +38,7 @@ namespace octans_ui {
 static constexpr size_t MAX_DEVICES = OCTANS_DISPLAY_LIMIT;
 
 /* Internal Win32 messages marshaled to the UI thread. */
+static constexpr UINT WM_APP_ALERT_CALLBACK   = WM_APP + 22;
 static constexpr UINT WM_APP_TRAY_CALLBACK    = WM_APP + 10;
 static constexpr UINT WM_APP_DEVICES_UPDATED  = WM_APP + 11;
 static constexpr UINT WM_APP_SHOW_PANEL       = WM_APP + 12;
@@ -49,7 +51,7 @@ static constexpr UINT WM_APP_TASKBAR_PROBE_DONE    = WM_APP + 18;
 static constexpr UINT WM_APP_DIAG_READY            = WM_APP + 19;
 static constexpr UINT WM_APP_SETTINGS_CONTENT     = WM_APP + 20;
 static constexpr UINT WM_APP_DISMISS_FOR_PANEL    = WM_APP + 21;
-static constexpr UINT WM_APP_DEFERRED_BALLOON_CLICK = WM_APP + 22;
+static constexpr UINT WM_APP_DEFERRED_BALLOON_CLICK = WM_APP + 23;
 
 /* 所有宿主窗口计时器共用同一编号空间；同键 SetTimer 会替换旧计时器。 */
 enum HostTimerId : UINT_PTR {
@@ -504,10 +506,10 @@ struct UiState : DisplayPrefs {
     DeviceAlertConfig alert_configs[MAX_DEVICES] = {};
     size_t alert_config_count = 0;
 
-    /* Per-device in-memory low-battery alert latch (prevents repeated popups until recharged). */
+    /* 按设备在内存中锁存低电量提醒，恢复充电前避免重复弹出。 */
     struct DeviceAlertLatch {
         char id[64];
-        bool alerted;
+        AlertDelivery delivery;
     };
     DeviceAlertLatch alert_latches[MAX_DEVICES] = {};
     size_t alert_latch_count = 0;
@@ -572,9 +574,6 @@ void FeedbackSeedDraftForDemo(int kind, int diag_done, int sheet_open);
 void ActionRunDemoAction(int action_id);
 void ActionRequestQuit();
 void ActionSetDemoHooks(const DemoMenuHooks *hooks);
-
-/* Helper: choose fallback primary device index when 0 pinned devices are active (-1 if none). */
-int SelectFallbackTrayDeviceIndex(const octans_device_view_t *devices, size_t count);
 
 constexpr int kPositionScale = 1000000;
 

@@ -600,17 +600,17 @@ static int reading_priority(const octans_proto_reading_t *r) {
     return p;
 }
 
-/* #107. With 60/120s polling, a single timeout already exceeds 45s.
- * Keep the existing time limit for other models. Never mask an explicit
- * disconnect or extend the lifetime of a stale slot. */
+/* #107：30 秒时第二次轮询落空已超过通常的 45 秒。
+ * 额外宽限同时受落空次数和经过时间限制，不增加 HID I/O。 */
 static int debounce_razer(octans_device_slot_t *s, uint64_t now) {
     if (s->view.vid != 0x1532u || !s->last_valid_ms ||
         s->view.power_state == OCTANS_PWR_SLEEPING || s->view.power_state == OCTANS_PWR_OFFLINE)
         return 0;
     uint64_t age = now - s->last_valid_ms;
-    if (s->view.pid == 0x00D7u && s->view.conn == OCTANS_CONN_DONGLE_24G && !s->missed_basilisk) {
-        s->missed_basilisk = 1;
-        if (age < OCTANS_ASLEEP_KEEP_MS) return 1;
+    if (s->view.pid == 0x00D7u && s->view.conn == OCTANS_CONN_DONGLE_24G) {
+        if (s->missed_basilisk < 3) ++s->missed_basilisk;
+        if (s->missed_basilisk == 1 && age < OCTANS_ASLEEP_KEEP_MS) return 1;
+        if (s->missed_basilisk == 2 && age < 90000ULL) return 1;
     }
     return age < 45000ULL;
 }
@@ -634,7 +634,8 @@ static void apply_readings(octans_merge_state_t *m,
     int updated_this_tick[OCTANS_MAX_DEVICES];
     int best_prio_this_tick[OCTANS_MAX_DEVICES];
     octans_conn_kind_t live_wireless_conn[OCTANS_MAX_DEVICES];
-    octans_proto_reading_t vxe_radio[OCTANS_MAX_DEVICES] = {0};
+    /* 保存配对接收器读数的值，不能保存指向栈上 canonical 副本的指针。 */
+    octans_proto_reading_t paired_radio[OCTANS_MAX_DEVICES] = {0};
     memset(updated_this_tick, 0, sizeof(updated_this_tick));
     memset(best_prio_this_tick, 0, sizeof(best_prio_this_tick));
     for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) live_wireless_conn[i] = OCTANS_CONN_UNKNOWN;
@@ -709,10 +710,14 @@ static void apply_readings(octans_merge_state_t *m,
 
         if (vgn_conn != OCTANS_CONN_UNKNOWN && vgn_radio_online) {
             live_wireless_conn[idx] = OCTANS_CONN_DONGLE_24G;
-        } else if (r->valid && !r->cached_reading &&
+        } else if (r->valid &&
                    (r->conn == OCTANS_CONN_DONGLE_24G || r->conn == OCTANS_CONN_NEARLINK)) {
-            live_wireless_conn[idx] = r->conn;
-            if (octans_vxe_compx_role(r->vid, r->pid) > 0) vxe_radio[idx] = *r;
+            if (!r->cached_reading) live_wireless_conn[idx] = r->conn;
+            /* 缓存仍可证明本轮枚举到接收器并参与有线配对，但不能单独维持活动无线连接。 */
+            if (octans_vxe_compx_role(r->vid, r->pid) > 0 ||
+                (r->vid == 0x373Bu && r->pid == 0x1155u) ||
+                (r->vid == 0x1D57u && r->pid == 0xFA60u && !wcscmp(r->name, L"Attack Shark G3 Pro")))
+                paired_radio[idx] = *r;
         }
 
         int prio = reading_priority(r);
@@ -863,16 +868,23 @@ static void apply_readings(octans_merge_state_t *m,
         if (m->slots[i].in_use && updated_this_tick[i] &&
             m->slots[i].view.conn == OCTANS_CONN_WIRED &&
             !octans_scyrox_mouse_pid(m->slots[i].view.vid, m->slots[i].view.pid) &&
-            live_wireless_conn[i] != OCTANS_CONN_UNKNOWN) {
+            (live_wireless_conn[i] != OCTANS_CONN_UNKNOWN || paired_radio[i].vid != 0)) {
             octans_device_slot_t *s = &m->slots[i];
-            s->view.conn = live_wireless_conn[i];
-            /* The USB battery wins, but the next scan must recognize the
-             * receiver even if the cable was enumerated first and removed. */
-            if (vxe_radio[i].vid != 0) {
-                s->view.vid = vxe_radio[i].vid;
-                s->view.pid = vxe_radio[i].pid;
-                memcpy(s->last_stable_id, vxe_radio[i].stable_id, sizeof(s->last_stable_id));
-                memcpy(s->input_group, vxe_radio[i].input_group, sizeof(s->input_group));
+            /* 缓存不能单独维持活动无线连接，但与有线同批配对时仍保留接收器身份。 */
+            s->view.conn = live_wireless_conn[i] != OCTANS_CONN_UNKNOWN
+                         ? live_wireless_conn[i] : paired_radio[i].conn;
+            /* 优先采用 USB 电量，同时保留接收器身份，便于后续仅枚举接收器时继续匹配。 */
+            if (paired_radio[i].vid != 0) {
+                const octans_proto_reading_t *radio = &paired_radio[i];
+                if (s->view.vid == 0x1D57u && s->view.pid == 0x212Cu &&
+                    s->view.battery_percent < 0 && !radio->cached_reading && radio->battery_percent >= 0) {
+                    s->view.battery_percent = radio->battery_percent;
+                    s->view.is_low_battery = radio->battery_percent <= 10;
+                }
+                s->view.vid = radio->vid;
+                s->view.pid = radio->pid;
+                memcpy(s->last_stable_id, radio->stable_id, sizeof(s->last_stable_id));
+                memcpy(s->input_group, radio->input_group, sizeof(s->input_group));
             }
         }
     }

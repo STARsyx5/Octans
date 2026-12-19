@@ -10,7 +10,7 @@
 namespace octans_ui {
 
 static constexpr UINT kSlotUidBase = 10;
-static constexpr UINT kNotificationUid = 1;
+static constexpr UINT kAlertUidBase = 0x4000u;
 static constexpr UINT_PTR kHostNotificationTimer = kHostTimerTrayNotification;
 
 /* Stable per-slot GUIDs so Windows 11 permanently remembers taskbar promotion once dragged out of '^' */
@@ -55,8 +55,6 @@ struct TrayContext {
 };
 
 static TrayContext g_tray;
-/* 通知载体独立于可见设备槽位；纯任务栏模式可能分离全部设备图标。 */
-static TraySlot g_notification_slot;
 struct PendingBalloon {
     wchar_t body[256] = {};
     const wchar_t *title = nullptr;
@@ -65,8 +63,10 @@ struct PendingBalloon {
     UINT tray_uid = 0;
     unsigned attempts = 0;
     TrayNotificationBatch batch = {};
+    TrayBalloonAttemptFn attempt = nullptr;
     TrayBalloonCommitFn commit = nullptr;
-    void *commit_userdata = nullptr;
+    TrayBalloonRetryAllowedFn retry_allowed = nullptr;
+    uint64_t commit_request = 0;
     uint64_t request_id = 0;
     bool active = false;
     bool shown = false;
@@ -76,7 +76,8 @@ static PendingBalloon g_pending_balloon;
 static TrayBalloonClickQueue g_deferred_balloon_clicks;
 static bool g_requesting_balloon = false;
 static uint64_t g_balloon_request_id = 0;
-static void RemoveNotificationSlot();
+static UINT g_next_alert_uid = kAlertUidBase;
+static void RemoveWarningBalloon(UINT uid);
 static void ResetDeferredBalloonClicks();
 
 static bool DetectTaskbarDarkMode() {
@@ -921,14 +922,9 @@ static void FormatSingleDeviceLine(const octans_device_view_t &d, wchar_t *line,
     const wchar_t *nm = d.name[0] ? d.name : L"Device";
     if (d.power_state == OCTANS_PWR_OFFLINE) {
         _snwprintf(line, cap - 1, L"%ls%ls: %ls", nl, nm, Tr(STR_PWR_OFFLINE));
-    } else if (d.power_state == OCTANS_PWR_SLEEPING) {
-        if (d.battery_percent >= 0) {
-            _snwprintf(line, cap - 1, L"%ls%ls: %d%% (%ls)", nl, nm, static_cast<int>(d.battery_percent), Tr(STR_PWR_SLEEPING));
-        } else {
-            _snwprintf(line, cap - 1, L"%ls%ls: %ls", nl, nm, Tr(STR_PWR_SLEEPING));
-        }
-    } else if (d.power_state == OCTANS_PWR_CHARGING) {
-        _snwprintf(line, cap - 1, L"%ls%ls: %d%% (%ls)", nl, nm, static_cast<int>(d.battery_percent), Tr(STR_PWR_CHARGING));
+    } else if (d.power_state == OCTANS_PWR_CHARGING && d.battery_percent < 0) {
+        // #224：手柄可能只报告充电状态，没有数值电量。
+        _snwprintf(line, cap - 1, L"%ls%ls: %ls", nl, nm, Tr(STR_PWR_CHARGING));
     } else if (d.battery_percent >= 0) {
         _snwprintf(line, cap - 1, L"%ls%ls: %d%%", nl, nm, static_cast<int>(d.battery_percent));
     } else {
@@ -1208,7 +1204,6 @@ bool TrayInit(HWND host_hwnd) {
         g_tray.slots[i] = {};
         DeleteTraySlotIdentities(host_hwnd, i);
     }
-    RemoveNotificationSlot();
 
     const UiState &st = GetState();
     if (st.display_mode == DISPLAY_MODE_TASKBAR_ONLY && st.taskbar_display[0]) {
@@ -1233,7 +1228,6 @@ void TrayShutdown() {
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         RemoveTraySlot(g_tray.slots[i]);
     }
-    RemoveNotificationSlot();
     g_tray.round_stroke.Reset();
     g_tray.dwrite_factory.Reset();
     g_tray.d2d_factory.Reset();
@@ -1403,7 +1397,6 @@ void TrayHandleTaskbarCreated() {
     ResetDeferredBalloonClicks();
     retry_left = 15;
     ShutdownTaskbarBattery();
-    RemoveNotificationSlot();
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         DeleteTraySlotIdentities(g_tray.host_hwnd, i);
         g_tray.slots[i].active = false;
@@ -1604,105 +1597,18 @@ void TrayReleaseRenderCache() {
     g_tray.d2d_factory.Reset();
 }
 
-static bool NotifyIcon(const TraySlot &slot, const wchar_t *title, const wchar_t *body) {
-    NOTIFYICONDATAW nid = {};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = g_tray.host_hwnd;
-    nid.uID = slot.uid;
-    nid.uFlags = NIF_INFO;
-    if (slot.use_guid) {
-        nid.uFlags |= NIF_GUID;
-        nid.guidItem = slot.guid;
-    }
-    nid.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
-    wcsncpy(nid.szInfoTitle, title, 63);
-    nid.szInfoTitle[63] = L'\0';
-    wcsncpy(nid.szInfo, body, 255);
-    nid.szInfo[255] = L'\0';
-    return Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
-}
-
-static void RemoveNotificationSlot() {
-    if (g_tray.host_hwnd) {
-        NOTIFYICONDATAW nid = {};
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = g_tray.host_hwnd;
-        nid.uID = kNotificationUid;
-        nid.uFlags = NIF_GUID;
-        nid.guidItem = MakeSlotGuid(0xFFu);
-        Shell_NotifyIconW(NIM_DELETE, &nid);
-        nid.uFlags = 0;
-        Shell_NotifyIconW(NIM_DELETE, &nid);
-    }
-    if (g_notification_slot.hicon) DestroyIcon(g_notification_slot.hicon);
-    g_notification_slot = {};
-}
-
-static bool EnsureNotificationSlot() {
-    if (!g_tray.host_hwnd) return false;
-    if (!g_notification_slot.active) {
-        RemoveNotificationSlot();
-        TraySlot fresh = {};
-        fresh.uid = kNotificationUid;
-        fresh.use_guid = true;
-        fresh.guid = MakeSlotGuid(0xFFu);
-        HICON icon = RenderTrayIcon(nullptr, GetState().tray_style, GetState().tray_scale,
-                                    GetTrayIconPx(GetTaskbarDpi()), DetectTaskbarDarkMode());
-        NOTIFYICONDATAW nid = {};
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = g_tray.host_hwnd;
-        nid.uID = fresh.uid;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID | NIF_STATE;
-        nid.uCallbackMessage = WM_APP_TRAY_CALLBACK;
-        nid.guidItem = fresh.guid;
-        nid.dwStateMask = NIS_HIDDEN;
-        nid.dwState = NIS_HIDDEN;
-        nid.hIcon = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
-        wcsncpy(nid.szTip, L"Octans", 127);
-        nid.szTip[127] = L'\0';
-        BOOL ok = Shell_NotifyIconW(NIM_ADD, &nid);
-        if (!ok) {
-            NOTIFYICONDATAW del = {};
-            del.cbSize = sizeof(del);
-            del.hWnd = g_tray.host_hwnd;
-            del.uID = fresh.uid;
-            del.uFlags = NIF_GUID;
-            del.guidItem = fresh.guid;
-            Shell_NotifyIconW(NIM_DELETE, &del);
-            del.uFlags = 0;
-            Shell_NotifyIconW(NIM_DELETE, &del);
-            nid.uFlags &= ~static_cast<UINT>(NIF_GUID);
-            ok = Shell_NotifyIconW(NIM_ADD, &nid);
-            fresh.use_guid = false;
-        }
-        if (!ok) {
-            if (icon) DestroyIcon(icon);
-            return false;
-        }
-        fresh.hicon = icon;
-
-        NOTIFYICONDATAW version = {};
-        version.cbSize = sizeof(version);
-        version.hWnd = g_tray.host_hwnd;
-        version.uID = fresh.uid;
-        version.uVersion = NOTIFYICON_VERSION_4;
-        if (fresh.use_guid) {
-            version.uFlags = NIF_GUID;
-            version.guidItem = fresh.guid;
-        }
-        Shell_NotifyIconW(NIM_SETVERSION, &version);
-        g_notification_slot = fresh;
-        g_notification_slot.active = true;
-    }
-    return true;
-}
-
-bool TrayIsNotificationUid(UINT tray_uid) {
-    return tray_uid == kNotificationUid;
-}
-
 bool TrayHasPendingBalloon() {
     return g_pending_balloon.active;
+}
+
+bool TrayGetPendingBalloonClick(UINT tray_uid, TrayDeferredBalloonClick *out) {
+    if (!out) return false;
+    *out = {};
+    out->tray_uid = tray_uid;
+    if (!g_pending_balloon.active || g_pending_balloon.tray_uid != tray_uid) return false;
+    out->request_id = g_pending_balloon.request_id;
+    snprintf(out->device_id, sizeof(out->device_id), "%s", g_pending_balloon.device_id);
+    return out->device_id[0] != '\0';
 }
 
 bool TrayIsBalloonRequestInProgress() {
@@ -1715,17 +1621,9 @@ static void CancelNotificationTimer() {
 
 void TrayCancelPendingBalloon() {
     CancelNotificationTimer();
+    const UINT uid = g_pending_balloon.active ? g_pending_balloon.tray_uid : 0;
     g_pending_balloon = {};
-}
-
-bool TrayGetPendingBalloonClick(UINT tray_uid, TrayDeferredBalloonClick *out) {
-    if (!out) return false;
-    *out = {};
-    out->tray_uid = tray_uid;
-    if (!g_pending_balloon.active || g_pending_balloon.tray_uid != tray_uid) return false;
-    out->request_id = g_pending_balloon.request_id;
-    snprintf(out->device_id, sizeof(out->device_id), "%s", g_pending_balloon.device_id);
-    return out->device_id[0] != '\0';
+    RemoveWarningBalloon(uid);
 }
 
 static void ResetDeferredBalloonClicks() {
@@ -1750,15 +1648,13 @@ void TrayFinishBalloonClick(const TrayDeferredBalloonClick &click) {
     TrayCancelPendingBalloon();
 }
 
-static void ClearBalloonForUid(UINT tray_uid) {
-    if (!g_tray.host_hwnd) return;
-    const TraySlot *slot = nullptr;
-    if (tray_uid == kNotificationUid) {
-        slot = &g_notification_slot;
-    } else if (tray_uid >= kSlotUidBase && (tray_uid - kSlotUidBase) < MAX_DEVICES) {
-        slot = &g_tray.slots[tray_uid - kSlotUidBase];
-    }
-    if (slot && slot->active) NotifyIcon(*slot, L"", L"");
+static void RemoveWarningBalloon(UINT uid) {
+    if (!uid || !g_tray.host_hwnd) return;
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_tray.host_hwnd;
+    nid.uID = uid;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
 static void CALLBACK NotificationRetryProc(HWND host, UINT, UINT_PTR id, DWORD) {
@@ -1773,25 +1669,31 @@ static void CALLBACK NotificationRetryProc(HWND host, UINT, UINT_PTR id, DWORD) 
     PendingBalloon retry = g_pending_balloon;
     retry.title = retry.title_storage;
     const unsigned attempts = retry.attempts;
+    /* 状态恢复或用户关闭告警后，旧批次不得重新发出请求。 */
+    if (retry.retry_allowed && !retry.retry_allowed(retry.batch, retry.commit_request)) {
+        TrayCancelPendingBalloon();
+        return;
+    }
     TrayCancelPendingBalloon();
-    TrayShowWarningBalloon(retry.batch, retry.title, retry.body, retry.commit, retry.commit_userdata, attempts + 1u);
+    TrayShowWarningBalloon(retry.batch, retry.title, retry.body, retry.attempt, retry.commit,
+                           retry.retry_allowed, retry.commit_request, attempts + 1u);
 }
 
 static void CALLBACK NotificationWatchdogProc(HWND host, UINT, UINT_PTR id, DWORD) {
     if (host != g_tray.host_hwnd || id != kHostNotificationTimer || !g_pending_balloon.active) return;
     KillTimer(host, id);
-    UINT uid = g_pending_balloon.tray_uid;
     /* 没有展示回调也可能是系统静默丢弃；释放待展示状态，让后续新采样可以再次请求。 */
     TrayCancelPendingBalloon();
-    ClearBalloonForUid(uid);
 }
 
 bool TrayShowWarningBalloon(const TrayNotificationBatch &batch, const wchar_t *title, const wchar_t *body,
-                            TrayBalloonCommitFn commit, void *userdata, unsigned attempts) {
+                            TrayBalloonAttemptFn attempt, TrayBalloonCommitFn commit,
+                            TrayBalloonRetryAllowedFn retry_allowed, uint64_t commit_request,
+                            unsigned attempts) {
     if (!g_tray.host_hwnd || !title || !body || !body[0] || batch.count == 0 ||
         batch.count > MAX_DEVICES || TrayHasPendingBalloon()) return false;
 
-    /* 先建立独立副本和待展示状态，Shell 可能在 NIM_MODIFY 内同步派发任意回调。 */
+    /* 先建立独立副本和待展示状态，Shell 可能在 NIM_ADD 或 NIM_MODIFY 内同步派发回调。 */
     PendingBalloon pending = {};
     wcsncpy(pending.title_storage, title, 63);
     pending.title_storage[63] = L'\0';
@@ -1802,58 +1704,46 @@ bool TrayShowWarningBalloon(const TrayNotificationBatch &batch, const wchar_t *t
     pending.device_id[0] = '\0';
     snprintf(pending.device_id, sizeof(pending.device_id), "%s", batch.ids[0]);
     pending.attempts = attempts ? attempts : 1u;
+    pending.attempt = attempt;
     pending.commit = commit;
-    pending.commit_userdata = userdata;
-
-    /* 优先使用可见设备图标，让点击气球定位到对应设备；任务栏-only 则回退到隐藏载体。 */
-    int slot_idx = -1;
-    for (size_t i = 0; i < MAX_DEVICES; ++i) {
-        if (g_tray.slots[i].active && strcmp(g_tray.slots[i].device_id, pending.device_id) == 0) {
-            slot_idx = static_cast<int>(i);
-            break;
-        }
-    }
-    if (slot_idx < 0) {
-        for (size_t i = 0; i < MAX_DEVICES; ++i) {
-            if (g_tray.slots[i].active) {
-                slot_idx = static_cast<int>(i);
-                break;
-            }
-        }
-    }
-    pending.tray_uid = slot_idx >= 0 ? g_tray.slots[slot_idx].uid : kNotificationUid;
+    pending.retry_allowed = retry_allowed;
+    pending.commit_request = commit_request;
+    if (++g_next_alert_uid > 0xFFFFu) g_next_alert_uid = kAlertUidBase;
+    pending.tray_uid = g_next_alert_uid;
     pending.request_id = ++g_balloon_request_id;
     pending.active = true;
     g_requesting_balloon = true;
     g_pending_balloon = pending;
     g_pending_balloon.title = g_pending_balloon.title_storage;
-    bool accepted = false;
-    if (slot_idx >= 0) accepted = NotifyIcon(g_tray.slots[slot_idx], pending.title, pending.body);
-    /* 只要已发出 NIM_MODIFY，之后的同步或异步回调都必须按新状态处理。 */
-    g_requesting_balloon = false;
-    if (!accepted && g_pending_balloon.request_id == pending.request_id) {
-        /* 可见图标在发送前失效时同样回退到隐藏载体，避免吞掉告警。 */
-        if (EnsureNotificationSlot()) {
-            /* 回退载体已改变，同步点击必须重新延迟到最终载体。 */
-            g_requesting_balloon = true;
-            g_pending_balloon.tray_uid = kNotificationUid;
-            accepted = NotifyIcon(g_notification_slot, pending.title, pending.body);
-            g_requesting_balloon = false;
-            if (!accepted) {
-                RemoveNotificationSlot();
-                g_requesting_balloon = true;
-                accepted = EnsureNotificationSlot() && NotifyIcon(g_notification_slot, pending.title, pending.body);
-                g_requesting_balloon = false;
-            }
-        }
+    /* 每次 Shell 请求都计入同一低电量周期的预算，包括托盘内部重试。 */
+    if (pending.attempt) pending.attempt(pending.batch, pending.commit_request);
+
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_tray.host_hwnd;
+    nid.uID = pending.tray_uid;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_STATE;
+    nid.uCallbackMessage = WM_APP_ALERT_CALLBACK;
+    nid.dwStateMask = nid.dwState = NIS_HIDDEN;
+    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    bool accepted = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    if (accepted) {
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+        wcsncpy(nid.szInfoTitle, pending.title, 63);
+        nid.szInfoTitle[63] = L'\0';
+        wcsncpy(nid.szInfo, pending.body, 255);
+        nid.szInfo[255] = L'\0';
+        accepted = Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
     }
+    /* 只要已发出 Shell 请求，之后的同步或异步回调都必须按新状态处理。 */
+    g_requesting_balloon = false;
     if (!accepted || g_pending_balloon.request_id != pending.request_id || !g_pending_balloon.active) {
         /* 回调可能已提交展示或点击；失败时只清理仍属于本次请求的状态。 */
-        if (g_pending_balloon.request_id == pending.request_id && g_pending_balloon.active) {
-            UINT uid = g_pending_balloon.tray_uid;
+        if (g_pending_balloon.request_id == pending.request_id && g_pending_balloon.active)
             TrayCancelPendingBalloon();
-            ClearBalloonForUid(uid);
-        }
+        else
+            RemoveWarningBalloon(pending.tray_uid);
         return false;
     }
 
@@ -1866,9 +1756,7 @@ bool TrayShowWarningBalloon(const TrayNotificationBatch &batch, const wchar_t *t
         return true;
     }
     if (!SetTimer(g_tray.host_hwnd, kHostNotificationTimer, 60000u, NotificationWatchdogProc)) {
-        UINT uid = g_pending_balloon.tray_uid;
         TrayCancelPendingBalloon();
-        ClearBalloonForUid(uid);
         return false;
     }
     return true;
@@ -1882,7 +1770,7 @@ void TrayOnBalloonEvent(UINT tray_uid, UINT event) {
          * 展示期间继续保留设备身份，供用户点击定位，直到隐藏或超时。 */
         if (!g_pending_balloon.shown) {
             g_pending_balloon.shown = true;
-            if (g_pending_balloon.commit) g_pending_balloon.commit(g_pending_balloon.batch, g_pending_balloon.commit_userdata);
+            if (g_pending_balloon.commit) g_pending_balloon.commit(g_pending_balloon.batch, g_pending_balloon.commit_request, nullptr);
         }
         CancelNotificationTimer();
         if (g_tray.host_hwnd) {
@@ -1894,7 +1782,7 @@ void TrayOnBalloonEvent(UINT tray_uid, UINT event) {
         /* 这些事件同样证明气球曾展示；兼容没有 SHOW 回调的 Shell 实现。 */
         if (!g_pending_balloon.shown) {
             g_pending_balloon.shown = true;
-            if (g_pending_balloon.commit) g_pending_balloon.commit(g_pending_balloon.batch, g_pending_balloon.commit_userdata);
+            if (g_pending_balloon.commit) g_pending_balloon.commit(g_pending_balloon.batch, g_pending_balloon.commit_request, nullptr);
         }
         if (event == NIN_BALLOONTIMEOUT) TrayCancelPendingBalloon();
         return;
@@ -1907,6 +1795,10 @@ void TrayOnBalloonEvent(UINT tray_uid, UINT event) {
     }
     /* 从未展示就隐藏通常来自免打扰或系统抑制；保留后续重试，不能锁存。 */
     g_pending_balloon.hidden = true;
+    if (g_pending_balloon.attempts >= 3u) {
+        TrayCancelPendingBalloon();
+        return;
+    }
     if (!SetTimer(g_tray.host_hwnd, kHostNotificationTimer, 30000u, NotificationRetryProc))
         TrayCancelPendingBalloon();
 }
