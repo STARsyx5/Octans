@@ -2013,7 +2013,8 @@ static void ShowAppearanceDropdown(SettingsState &s, int hit) {
 }
 
 static void ToggleFixedPosition(SettingsState &s) {
-    if (s.id[0] || s.prefs.display_mode == DISPLAY_MODE_TRAY_ONLY) return;
+    /* 逐设备与全局设置共用位置字段；可见开关不能对逐设备设置直接失效。 */
+    if (s.prefs.display_mode == DISPLAY_MODE_TRAY_ONLY) return;
     s.prefs.capsule_anchor = s.prefs.capsule_anchor == ANCHOR_CUSTOM ? ANCHOR_AUTO : ANCHOR_CUSTOM;
     ApplyDisplay(s.id, s.prefs, DISP_POSITION);
     StartSettingsAnim(s);

@@ -76,7 +76,9 @@ static inline int octans_display_allows(const octans_display_scope_t *scope, con
     if (scope->panel_open) return 1;
     if (scope->follow_mask & octans_follow_flag(kind)) {
         if (kind != OCTANS_DEV_MOUSE && kind != OCTANS_DEV_KEYBOARD) return 1;
-        if (kind == OCTANS_DEV_KEYBOARD && scope->keyboard[0]) return !strcmp(id, scope->keyboard);
+        if (kind == OCTANS_DEV_KEYBOARD && scope->keyboard[0] &&
+            !octans_id_listed(scope->hidden, scope->hidden_count, scope->keyboard))
+            return !strcmp(id, scope->keyboard);
         return active;
     }
     if (!octans_id_listed(scope->pinned, scope->pinned_count, id)) return 0;
@@ -88,7 +90,8 @@ static inline int octans_display_has_target(const octans_display_scope_t *scope,
                                             int keyboard_active, int mouse_active) {
     if (scope->panel_open || scope->pinned_count || (scope->follow_mask & OCTANS_NON_INPUT_KINDS)) return 1;
     if ((scope->follow_mask & OCTANS_FOLLOW_KEYBOARD) &&
-        (keyboard_active || scope->keyboard[0])) return 1;
+        (keyboard_active || (scope->keyboard[0] &&
+         !octans_id_listed(scope->hidden, scope->hidden_count, scope->keyboard)))) return 1;
     return (scope->follow_mask & OCTANS_FOLLOW_MOUSE) && mouse_active;
 }
 

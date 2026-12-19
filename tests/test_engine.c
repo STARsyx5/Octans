@@ -10115,6 +10115,16 @@ static void test_input_follow_and_idle(void) {
     ASSERT_EQ_INT(0, octans_mouse_listen_remaining(61000, 1000, 301000));
     ASSERT_EQ_INT(59000, octans_mouse_listen_remaining(61000, 60000, 301000));
     ASSERT_TRUE(octans_mouse_visible(&devices[2], ""));
+    /* 当前键盘被隐藏后，旧范围不能继续锁死其他键盘或伪造显示目标。 */
+    octans_display_scope_t removed_keyboard = {0};
+    removed_keyboard.follow_mask = OCTANS_FOLLOW_KEYBOARD;
+    strcpy(removed_keyboard.keyboard, "removed");
+    strcpy(removed_keyboard.hidden[0], "removed");
+    removed_keyboard.hidden_count = 1;
+    ASSERT_TRUE(octans_display_allows(&removed_keyboard, "other", OCTANS_DEV_KEYBOARD, 1));
+    ASSERT_TRUE(!octans_display_allows(&removed_keyboard, "removed", OCTANS_DEV_KEYBOARD, 1));
+    ASSERT_TRUE(!octans_display_has_target(&removed_keyboard, 0, 0));
+    ASSERT_TRUE(octans_display_has_target(&removed_keyboard, 1, 0));
     ASSERT_TRUE(!octans_mouse_visible(devices, ""));
     ASSERT_TRUE(!octans_mouse_visible(devices, "pong"));
     ASSERT_TRUE(octans_mouse_visible(devices, "k5"));
@@ -12021,6 +12031,18 @@ static void test_apple_reading_merge(void) {
     ASSERT_EQ_INT(1, (int)n);
     ASSERT_EQ_INT(80, (int)views[0].battery_percent);
     ASSERT_EQ_INT(1, (int)views[0].battery_parts);
+
+    /* 无 MAC 的 Apple 单元沿用 apple:<pid> 稳定 ID，但显示键仍是规范化型号键。 */
+    octans_proto_reading_t no_mac = apple;
+    strcpy(no_mac.stable_id, "apple:2019");
+    char no_mac_id[64];
+    octans_merge_key(&no_mac, no_mac_id, sizeof(no_mac_id));
+    ASSERT_TRUE(!strcmp(no_mac_id, "dev:004c:airpods4"));
+    octans_display_scope_t apple_pin = {0};
+    apple_pin.pinned_count = 1;
+    strcpy(apple_pin.pinned[0], no_mac_id);
+    ASSERT_TRUE(octans_display_allows(&apple_pin, no_mac_id, OCTANS_DEV_EARBUDS, 0));
+    ASSERT_TRUE(!octans_display_allows(&apple_pin, no_mac.stable_id, OCTANS_DEV_EARBUDS, 0));
 
     /* A single-battery headset keeps the card free of component levels. */
     octans_proto_reading_t max;

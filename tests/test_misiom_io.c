@@ -12,6 +12,7 @@
 
 static int writes, reads, features, opens, closes, timeouts, paused;
 static int standard_percent = 52;
+static int xmos_battery = -1, xmos_offline;
 static const wchar_t *last_path;
 
 static int mock_usb_group(const wchar_t *path, char out[64]) {
@@ -126,8 +127,13 @@ static int mock_ioctl(HANDLE handle, unsigned long code, void *input, unsigned l
     assert(output && returned);
     uint8_t *reply = output;
     memset(reply, 0, 64u);
+    if (xmos_offline) {
+        *returned = 2u;
+        return 1;
+    }
+    if (xmos_battery < 0) return 0;
     reply[0] = 0x87u;
-    reply[1] = 0u;
+    reply[1] = (uint8_t)xmos_battery;
     *returned = 2u;
     return 1;
 }
@@ -219,6 +225,21 @@ int main(void) {
     assert(out[0].battery_percent == 0 && out[0].valid && features == 3);
     timeouts = 0;
     standard_percent = 52;
+
+    /* XMOS 成功解析后必须保留电量，不能被后续初始化清空。
+     * 此场景不提供 Aries 与标准 HID 接口，确保不会先被 Aries 成功查询抢先。 */
+    octans_hid_info_t xmos_only[1];
+    xmos_only[0] = ifaces[0];
+    xmos_only[0].usage = 2u;
+    xmos_battery = 67;
+    assert(octans_misiom_poll_all(NULL, xmos_only, 1, NULL, out, 5, only_selected, first) == 1);
+    assert(out[0].valid && out[0].battery_percent == 67 && !strcmp(out[0].source_tag, "misiom_xmosctl"));
+    assert(features == 3 && opens == closes);
+    xmos_battery = -1;
+    xmos_offline = 1;
+    assert(octans_misiom_poll_all(NULL, xmos_only, 1, NULL, out, 5, only_selected, first) == 1);
+    assert(out[0].offline && out[0].power_state == OCTANS_PWR_OFFLINE && !out[0].valid);
+    xmos_offline = 0;
 
     uint8_t reply[64] = {0x55u, 0x70u, 0u};
     octans_proto_reading_t parsed;

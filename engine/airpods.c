@@ -514,6 +514,8 @@ size_t octans_airpods_poll_selected(octans_proto_reading_t *out, size_t max_coun
     for (size_t i = 0; i < unit_count && produced < max_count; ++i) {
         const octans_apple_unit_t *u = &units[i];
         if (!wanted[i]) continue;
+        /* BLE 广播地址会轮换，广告只能按型号选择；不能仅用 wanted 放宽歧义检查，
+         * 否则同型号另一只耳机的左右耳或充电盒分量会被写入固定卡片。 */
         if (octans_apple_unit_pid_is_ambiguous(units, unit_count, u->pid)) continue;
 
         int pid_taken = 0;

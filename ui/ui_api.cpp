@@ -877,11 +877,18 @@ void SyncDisplayScope() {
         scope.pinned_count = (g_state.follow_mask & OCTANS_SHOW_PINS) ? g_state.pinned_count : 0;
         memcpy(scope.pinned, g_state.pinned_ids, scope.pinned_count * sizeof(scope.pinned[0]));
         if (scope.follow_mask & OCTANS_FOLLOW_KEYBOARD) {
+            const char *active = g_state.active_keyboard;
+            if (IsDeviceHidden(g_state, active)) {
+                /* 删除或隐藏当前键盘后不能继续把显示范围锁在失效身份上。 */
+                g_state.active_keyboard[0] = '\0';
+                g_pending_keyboard = 0;
+                active = g_state.active_keyboard;
+            }
             int selected = octans_follow_index_with_kinds(g_state.devices, g_state.raw_kinds,
                                                           g_state.device_count, OCTANS_DEV_KEYBOARD,
-                                                          g_state.active_keyboard);
-            const char *id = !g_state.active_keyboard[0] && selected >= 0
-                ? g_state.devices[selected].id : g_state.active_keyboard;
+                                                          active);
+            const char *id = !active[0] && selected >= 0
+                ? g_state.devices[selected].id : active;
             memcpy(scope.keyboard, id, sizeof(scope.keyboard));
         }
     }

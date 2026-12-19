@@ -1734,6 +1734,10 @@ static int select_bluetooth(void *ctx, const char *id, octans_device_kind_t kind
 }
 
 static int select_apple(void *ctx, const char *id) {
+    octans_engine_t *eng = ctx;
+    /* 无 MAC 的 Apple 读数在合并后使用 dev:004c:<名称>；先放行 Apple 专用枚举，
+     * 再由 allow_reading() 按最终卡片 ID 精确筛选，不能要求固定名单匹配 apple:<pid>。 */
+    if (scope_has_prefix(eng, "dev:004c:")) return 1;
     return select_bluetooth(ctx, id, OCTANS_DEV_HEADSET) || select_bluetooth(ctx, id, OCTANS_DEV_EARBUDS);
 }
 
@@ -1887,6 +1891,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     char mouse_id[64];
     unsigned categories = eng->scope.follow_mask & OCTANS_NON_INPUT_KINDS;
     int apple = scope_has_prefix(eng, "bt:") || scope_has_prefix(eng, "apple:") ||
+                scope_has_prefix(eng, "dev:004c:") ||
                 (categories & (octans_follow_flag(OCTANS_DEV_HEADSET) | octans_follow_flag(OCTANS_DEV_EARBUDS)));
     int bluetooth = apple || categories || bluetooth_mouse_id(eng, mouse_id);
     if (!apple && octans_ble_active()) octans_ble_stop();
