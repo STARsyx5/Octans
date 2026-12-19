@@ -224,6 +224,16 @@ if ($LASTEXITCODE -ne 0) { throw "通知请求边界测试编译失败" }
 & .\build\test_tray_alert.exe
 if ($LASTEXITCODE -ne 0) { throw "通知请求边界测试失败" }
 
+Write-Host "[4.3/7] Building & running build\test_alert_cycle.exe..."
+$cycleTestLib = "build\liboctans_ui_cycle_test.a"
+Copy-Item -LiteralPath $libOut -Destination $cycleTestLib -Force
+& llvm-ar d $cycleTestLib ui_api.o ui_tray.o
+if ($LASTEXITCODE -ne 0) { throw "低电量周期测试库裁剪失败" }
+& clang++ @uiFlags -nostdlib++ tests\test_alert_cycle.cpp $cycleTestLib @orderTestLibs -o build\test_alert_cycle.exe
+if ($LASTEXITCODE -ne 0) { throw "低电量周期测试编译失败" }
+& .\build\test_alert_cycle.exe
+if ($LASTEXITCODE -ne 0) { throw "低电量周期测试失败" }
+
 Write-Host "[5/7] Building build\Octans.exe (Combined Tray App)..."
 $resObj = "build\obj_app\octans_res.o"
 & windres -I app -I assets app\octans.rc -O coff -o $resObj

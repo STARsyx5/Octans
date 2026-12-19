@@ -140,7 +140,7 @@ tests/      协议解析、扫描回放、觅声 I/O 回放、协议表匹配、
 需要 Windows 10/11 与 LLVM-MinGW (UCRT) 工具链（打包安装程序需 Inno Setup 6）：
 
 ```powershell
-# 一键编译命令行工具，运行引擎、设备扫描、觅声 I/O、低电量通知、通知请求边界、字体、通知点击身份、任务栏排列与更新器检查，并构建 build\Octans.exe
+# 一键编译命令行工具，运行引擎、设备扫描、觅声 I/O、低电量通知、低电量周期、通知请求边界、字体、通知点击身份、任务栏排列与更新器检查，并构建 build\Octans.exe
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # 一键构建并打包为 Windows 安装程序（输出 dist\Octans-Setup-v2.1.22.exe）

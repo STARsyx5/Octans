@@ -140,7 +140,7 @@ tests/      Unit tests covering protocol parsing, scan replay, Misiom I/O replay
 Requires Windows 10/11 and the LLVM-MinGW (UCRT) toolchain (plus Inno Setup 6 for packaging):
 
 ```powershell
-# Build CLI, run engine, scan, Misiom I/O, low battery alert, notification request boundary, font, notification click identity, taskbar ordering and updater checks, and build build\Octans.exe
+# Build CLI, run engine, scan, Misiom I/O, low battery alert, low battery cycle, notification request boundary, font, notification click identity, taskbar ordering and updater checks, and build build\Octans.exe
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 # Build and package the Windows installer (outputs dist\Octans-Setup-v2.1.22.exe)

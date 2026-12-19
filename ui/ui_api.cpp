@@ -755,8 +755,12 @@ static bool DeviceAlertCycleActive(const char *device_id) {
         const octans_device_view_t &d = g_state.devices[i];
         if (strcmp(d.id, device_id) != 0 || d.cached_at_s || d.cached_reading) continue;
         if (!IsDeviceAlertEnabled(g_state, d.id)) return false;
+        int reset_pct = GetDeviceAlertThreshold(g_state, d.id) + kAlertHysteresisPct;
+        if (reset_pct > 100) reset_pct = 100;
+        /* 高于触发阈值但尚未越过迟滞恢复线，仍属于同一低电量周期。
+         * 充电、满电、越过恢复线或关闭告警才真正结束周期。 */
         return d.power_state == OCTANS_PWR_DISCHARGING &&
-               d.battery_percent >= 0 && d.battery_percent <= GetDeviceAlertThreshold(g_state, d.id);
+               d.battery_percent >= 0 && d.battery_percent < reset_pct;
     }
     return false;
 }
