@@ -11,7 +11,7 @@ namespace octans_ui {
 
 static constexpr UINT kSlotUidBase = 10;
 static constexpr UINT kNotificationUid = 1;
-static constexpr UINT kHostNotificationTimer = 12;
+static constexpr UINT_PTR kHostNotificationTimer = kHostTimerTrayNotification;
 
 /* Stable per-slot GUIDs so Windows 11 permanently remembers taskbar promotion once dragged out of '^' */
 static GUID MakeSlotGuid(uint8_t slot_index) {
@@ -1169,7 +1169,7 @@ static void UpsertTraySlot(
     slot.last_tip[127] = L'\0';
 }
 
-static constexpr UINT_PTR kTrayInitRetryTimer = 11;
+static constexpr UINT_PTR kTrayInitRetryTimer = kHostTimerTrayInitRetry;
 static unsigned retry_left;
 static bool retry_armed;
 
@@ -1663,6 +1663,8 @@ static bool EnsureNotificationSlot() {
             del.uFlags = NIF_GUID;
             del.guidItem = fresh.guid;
             Shell_NotifyIconW(NIM_DELETE, &del);
+            del.uFlags = 0;
+            Shell_NotifyIconW(NIM_DELETE, &del);
             nid.uFlags &= ~static_cast<UINT>(NIF_GUID);
             ok = Shell_NotifyIconW(NIM_ADD, &nid);
             fresh.use_guid = false;
@@ -1899,6 +1901,8 @@ void TrayOnBalloonEvent(UINT tray_uid, UINT event) {
     }
     /* 从未展示就隐藏通常来自免打扰或系统抑制；保留后续重试，不能锁存。 */
     g_pending_balloon.hidden = true;
+    if (!SetTimer(g_tray.host_hwnd, kHostNotificationTimer, 30000u, NotificationRetryProc))
+        TrayCancelPendingBalloon();
 }
 
 } /* namespace octans_ui */

@@ -26,16 +26,16 @@ static HANDLE g_last_input[2] = {};
 static uint64_t g_input_time[2] = {};
 static uint64_t g_pending_keyboard = 0;
 static UINT g_msg_taskbar_created = 0;
-static constexpr UINT_PTR TIMER_SCAN_SETTLE      = 2;
-static constexpr UINT_PTR TIMER_SCAN_DONE_FADE   = 3;
-static constexpr UINT_PTR TIMER_IDLE_TRIM        = 4;
-static constexpr UINT_PTR TIMER_AUTO_UPDATE_BOOT = 5;
-static constexpr UINT_PTR TIMER_AUTO_UPDATE_POLL  = 6;
-static constexpr UINT_PTR TIMER_SCAN_WATCHDOG     = 7;
-static constexpr UINT_PTR TIMER_TASKBAR_REFRESH   = 8;
-static constexpr UINT_PTR TIMER_DIAG_SETTLE       = 9;
-static constexpr UINT_PTR TIMER_MOUSE_IDLE        = 10;
-static constexpr UINT_PTR TIMER_PANEL_SNAPSHOT    = 11;
+static constexpr UINT_PTR TIMER_SCAN_SETTLE      = kHostTimerScanSettle;
+static constexpr UINT_PTR TIMER_SCAN_DONE_FADE   = kHostTimerScanDoneFade;
+static constexpr UINT_PTR TIMER_IDLE_TRIM        = kHostTimerIdleTrim;
+static constexpr UINT_PTR TIMER_AUTO_UPDATE_BOOT = kHostTimerAutoUpdateBoot;
+static constexpr UINT_PTR TIMER_AUTO_UPDATE_POLL  = kHostTimerAutoUpdatePoll;
+static constexpr UINT_PTR TIMER_SCAN_WATCHDOG     = kHostTimerScanWatchdog;
+static constexpr UINT_PTR TIMER_TASKBAR_REFRESH   = kHostTimerTaskbarRefresh;
+static constexpr UINT_PTR TIMER_DIAG_SETTLE       = kHostTimerDiagSettle;
+static constexpr UINT_PTR TIMER_MOUSE_IDLE        = kHostTimerMouseIdle;
+static constexpr UINT_PTR TIMER_PANEL_SNAPSHOT    = kHostTimerPanelSnapshot;
 static constexpr uint64_t kAutoUpdateIntervalSec = 86400ULL;
 static octans_device_view_t g_deferred_devices[OCTANS_SNAPSHOT_CAP] = {};
 static size_t g_deferred_count = 0;
@@ -737,20 +737,10 @@ static UiState::DeviceAlertLatch *FindOrCreateAlertLatch(const char *device_id) 
 }
 
 static void CommitDisplayedLowBatteryAlerts(const TrayNotificationBatch &batch, void *) {
-    /* 只锁存本次通知实际列出的设备；未列出的设备留到后续请求，不能被聚合通知吞掉。 */
+    /* 批次创建时已确认这些设备满足告警条件；展示期间快照变化不得改写该事实。 */
     for (size_t i = 0; i < batch.count && i < MAX_DEVICES; ++i) {
-        const char *id = batch.ids[i];
-        for (size_t j = 0; j < g_state.device_count && j < MAX_DEVICES; ++j) {
-            const octans_device_view_t &d = g_state.devices[j];
-            if (strcmp(d.id, id) || d.cached_at_s || d.cached_reading ||
-                !IsDeviceAlertEnabled(g_state, d.id)) continue;
-            int reset_pct = GetDeviceAlertThreshold(g_state, d.id) + kAlertHysteresisPct;
-            if (reset_pct > 100) reset_pct = 100;
-            if (d.power_state != OCTANS_PWR_DISCHARGING || d.battery_percent < 0 ||
-                d.battery_percent >= reset_pct) continue;
-            auto *latch = FindOrCreateAlertLatch(d.id);
-            if (latch) latch->alerted = true;
-        }
+        auto *latch = FindOrCreateAlertLatch(batch.ids[i]);
+        if (latch) latch->alerted = true;
     }
 }
 
@@ -949,7 +939,8 @@ static void FilterAndStoreDevices(const octans_device_view_t *devices, size_t co
                 if (devices[i].power_state == OCTANS_PWR_OFFLINE && !strcmp(g_state.last_mouse.id, devices[i].id))
                     g_state.last_mouse.id[0] = '\0';
                 if (IsDeviceHidden(g_state, devices[i].id)) continue;
-                if (!octans_mouse_visible(&devices[i], nullptr)) continue;
+                if (!PanelIsVisible() && !IsDevicePinned(g_state, devices[i].id) &&
+                    !octans_mouse_visible(&devices[i], g_state.active_mouse)) continue;
                 if (devices[i].kind == OCTANS_DEV_MOUSE && devices[i].battery_percent < 0 &&
                     strcmp(g_state.active_mouse, devices[i].id)) continue;
                 if (count > MAX_DEVICES) {
@@ -2392,6 +2383,11 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
+            /* 启动时显示器查询可能失败；显示器恢复后必须补齐全局任务栏目标。 */
+            if (g_state.display_mode != DISPLAY_MODE_TRAY_ONLY && !g_state.taskbar_display[0]) {
+                EnsureDefaultTaskbarDisplay(g_state.taskbar_display);
+                SyncDisplayScope();
+            }
             TraySyncAll(g_state.devices, g_state.device_count, g_state.pinned_ids, g_state.pinned_count, g_state.tray_style, g_state.tray_scale);
             return 0;
 
@@ -2405,7 +2401,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } /* namespace octans_ui */
 
 /* ============================================================================
- * Public extern "C" ABI（include/octans_ui_api.h，必须与后端同版本构建）
+ * 对外 C 语言接口（include/octans_ui_api.h，必须与后端同版本构建）
  * ============================================================================ */
 
 extern "C" int octans_ui_init(const octans_backend_ops_t *ops, void *backend_ctx) {

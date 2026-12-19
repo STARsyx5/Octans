@@ -91,7 +91,7 @@ int octans_engine_poll(octans_engine_t *eng, int force_rescan);
 
 /** Run an automatic poll, even when re-enumerating after startup or hotplug. */
 int octans_engine_poll_background(octans_engine_t *eng, int force_rescan);
-int octans_engine_poll_waking(octans_engine_t *eng);
+int octans_engine_poll_waking(octans_engine_t *eng, void *wake_event);
 int octans_engine_note_input(octans_engine_t *eng, uint64_t key, octans_device_kind_t kind, char id[64]);
 void octans_engine_enable_input(octans_engine_t *eng);
 int octans_engine_set_display(octans_engine_t *eng, const octans_display_scope_t *scope);

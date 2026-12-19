@@ -768,9 +768,9 @@ static void apply_readings(octans_merge_state_t *m,
             if (mouse && battery && battery->cached_at_s) {
                 s->view.updated_ms = battery->cached_tick_ms;
                 s->last_valid_ms = battery->cached_tick_ms;
-            } else if (mouse && battery && battery->battery_percent < 0) {
-                s->view.updated_ms = 0;
-            } else if (battery && (!battery->cached_reading || s->view.updated_ms == 0u)) {
+            } else if (battery && (!battery->cached_reading || s->view.updated_ms == 0u) &&
+                       !(mouse && battery->battery_percent < 0)) {
+                /* 从未取得电量的在线回包不生成采样时间；已有时间则保持不变。 */
                 s->view.updated_ms = now_ms;
             }
 
@@ -818,6 +818,10 @@ static void apply_readings(octans_merge_state_t *m,
                 s->view.battery_case = -1;
                 s->view.battery_parts = 0;
             }
+        } else if (r->link_online && !updated_this_tick[idx]) {
+            /* 链路在线只证明本轮仍可见：保留电量、充电状态和真实采样时间，不能误判休眠。 */
+            updated_this_tick[idx] = 1;
+            best_prio_this_tick[idx] = prio;
         } else if (r->asleep || r->offline) {
             if (!updated_this_tick[idx]) {
                 updated_this_tick[idx] = 1;
@@ -922,9 +926,14 @@ int octans_merge_retain_mouse(const octans_merge_state_t *m, octans_proto_readin
             view->power_state == OCTANS_PWR_SLEEPING || view->power_state == OCTANS_PWR_OFFLINE ||
             strcmp(slot->input_group, reading->input_group) || view->vid != reading->vid ||
             view->pid != reading->pid || !view->updated_ms || now_ms - view->updated_ms > max_age_ms) continue;
-        if (octans_rapoo_air_max_model(reading->vid, reading->pid) &&
-            (!strncmp(reading->stable_id, "rapoo:", 6) || !strncmp(slot->last_stable_id, "rapoo:", 6)) &&
-            strcmp(reading->stable_id, slot->last_stable_id)) continue;
+        int instance_identity = reading->merge_by_stable_id ||
+                                !strncmp(reading->stable_id, "hidpp:", 6) ||
+                                !strncmp(reading->stable_id, "hidpp10:", 8) ||
+                                !strncmp(reading->stable_id, "rapoo:", 6) ||
+                                !strncmp(slot->last_stable_id, "hidpp:", 6) ||
+                                !strncmp(slot->last_stable_id, "hidpp10:", 8) ||
+                                !strncmp(slot->last_stable_id, "rapoo:", 6);
+        if (instance_identity && strcmp(reading->stable_id, slot->last_stable_id)) continue;
         reading->valid = 1;
         reading->link_online = 1;
         reading->battery_percent = view->battery_percent;
