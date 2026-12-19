@@ -200,6 +200,13 @@ if (Test-Path $libOut) { Remove-Item -Force $libOut }
 & llvm-ar rcs $libOut @uiObjs
 if ($LASTEXITCODE -ne 0) { throw "Archive failed for $libOut" }
 
+Write-Host "[4.1/7] Building & running build\test_taskbar_order.exe..."
+$orderTestLibs = ($backendLibs + $uiLibs) | Select-Object -Unique
+& clang++ @uiFlags -nostdlib++ tests\test_taskbar_order.cpp $libOut @orderTestLibs -o build\test_taskbar_order.exe
+if ($LASTEXITCODE -ne 0) { throw "任务栏排列测试编译失败" }
+& .\build\test_taskbar_order.exe
+if ($LASTEXITCODE -ne 0) { throw "任务栏排列测试失败" }
+
 Write-Host "[5/7] Building build\Octans.exe (Combined Tray App)..."
 $resObj = "build\obj_app\octans_res.o"
 & windres -I app -I assets app\octans.rc -O coff -o $resObj

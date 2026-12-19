@@ -15,6 +15,8 @@ namespace octans_ui {
 static constexpr UINT_PTR kTimerTooltip = 2;
 static constexpr UINT_PTR kTimerPlacement = 3;
 static constexpr UINT_PTR kHostTimerRefresh = kHostTimerTaskbarRefresh;
+// 自动排列共用 4 DIP 间距；120% 缩放下正好是 5 个物理像素。
+static constexpr int kAutoCapsuleGapDip = 4;
 
 using AccessibleObjectFromWindowFn = HRESULT (WINAPI *)(HWND, DWORD, REFIID, void **);
 
@@ -1695,7 +1697,7 @@ static void RefreshWidget(TaskbarWidget &widget, bool notify_availability_change
         EnsureAboveTaskbar(widget, bar);
         return;
     }
-    const int gap = MulDiv(4, dpi, 96);
+    const int gap = MulDiv(kAutoCapsuleGapDip, dpi, 96);
     const unsigned before = VisibleMask(widget);
     const RECT bounds = PlaceCapsules(widget, vertical, dpi, thickness, gap);
     if (IsRectEmpty(&bounds)) {
@@ -2322,6 +2324,21 @@ void ShutdownTaskbarBattery() {
     for (auto *w : widgets) if (w) ShutdownWidget(*w);
 }
 
+static bool CompactPairIsAutomatic(const TaskbarBatteryView *items, size_t count) {
+    return count == 2 && items && items[0].device && items[1].device &&
+        DisplayFor(items[0].device->id).capsule_anchor == ANCHOR_AUTO &&
+        DisplayFor(items[1].device->id).capsule_anchor == ANCHOR_AUTO;
+}
+
+static bool CompactPairNeedsSwap(const TaskbarBatteryView *items, size_t count,
+                                 unsigned follow_mask) {
+    return count == 2 && items && items[0].device && items[1].device &&
+        (follow_mask & OCTANS_FOLLOW_MOUSE) &&
+        (follow_mask & octans_follow_flag(OCTANS_DEV_HEADSET)) &&
+        items[0].device->kind == OCTANS_DEV_MOUSE &&
+        items[1].device->kind == OCTANS_DEV_HEADSET;
+}
+
 bool SyncTaskbarBattery(const TaskbarBatteryView *items, size_t count, bool dark) {
     wchar_t screens[MAX_DEVICES][CCHDEVICENAME] = {};
     bool used[MAX_DEVICES] = {};
@@ -2347,6 +2364,11 @@ bool SyncTaskbarBattery(const TaskbarBatteryView *items, size_t count, bool dark
             group[n++] = items[j];
             screens[j][0] = 0;
         }
+        /* 仅自动排列的鼠标/耳机双设备组改为耳机在左、鼠标在右；
+         * 自定义位置、其他类别和更多设备保持调用方顺序。 */
+        if (CompactPairIsAutomatic(group, n) &&
+            CompactPairNeedsSwap(group, n, GetState().follow_mask))
+            std::swap(group[0], group[1]);
         if (SyncWidget(*w, screens[i], group, n, dark)) available = true;
     }
     for (size_t i = 0; i < MAX_DEVICES; ++i)
