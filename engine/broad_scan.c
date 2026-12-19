@@ -360,7 +360,7 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
                 if (pending && tpl_name && octans_reading_is_live(&r) &&
                     pending->count < ARRAYSIZE(pending->hits)) {
                     size_t j = pending->count++;
-                    pending->hits[j].iface = (uint8_t)i;
+                    pending->hits[j].iface = i;
                     pending->hits[j].kind = probe_rule.kind;
                     pending->hits[j].variant = cands[c];
                 }

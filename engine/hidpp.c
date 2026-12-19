@@ -597,7 +597,8 @@ void octans_hidpp_set_slot_identity(octans_proto_reading_t *r, uint8_t slot, int
      * 预筛选和最终合并必须使用同一身份，且不得覆盖已读到的 HID++ 2.0 unitId。 */
     snprintf(r->stable_id, sizeof(r->stable_id), legacy ? "hidpp10:%04x:%04x:slot%u" : "hidpp:%04x:%04x:slot%u",
              r->vid, r->pid, (unsigned)slot);
-    if (legacy) r->merge_by_stable_id = 1;
+    /* 槽位号是实例身份；缺少 unitId 时也不能退化为跨接收器的型号键。 */
+    r->merge_by_stable_id = 1;
 }
 
 static int hidpp_read_v10_slot(hidpp_channel_t *ch, uint8_t slot, int legacy, octans_proto_reading_t *r) {
@@ -888,6 +889,9 @@ size_t octans_hidpp_poll_all(const octans_merge_state_t *schedule,
                 r.pid = long_if->pid;
                 r.kind = OCTANS_DEV_HEADSET;
                 wcsncpy(r.name, hs_name, 63);
+                /* 预筛选与最终合并必须使用同一个固定身份。 */
+                snprintf(r.stable_id, sizeof(r.stable_id),
+                         "hidpp:%04x:%04x", long_if->vid, long_if->pid);
                 if (selected && !selected(ctx, &r)) {
                     if (ch.has_short) octans_hid_close(&ch.short_dev);
                     octans_hid_close(&ch.long_dev);

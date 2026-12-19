@@ -14,7 +14,7 @@ namespace octans_ui {
 
 static constexpr UINT_PTR kTimerTooltip = 2;
 static constexpr UINT_PTR kTimerPlacement = 3;
-static constexpr UINT_PTR kHostTimerRefresh = 8; /* Matches TIMER_TASKBAR_REFRESH in ui_api.cpp */
+static constexpr UINT_PTR kHostTimerRefresh = kHostTimerTaskbarRefresh;
 
 using AccessibleObjectFromWindowFn = HRESULT (WINAPI *)(HWND, DWORD, REFIID, void **);
 
@@ -2356,7 +2356,7 @@ bool SyncTaskbarBattery(const TaskbarBatteryView *items, size_t count, bool dark
 
 // Explorer owns the notification icon. Track only a press initiated on one
 // of our devices, without capturing input from the shell or installing hooks.
-static constexpr UINT_PTR kDragTimer = 9;
+static constexpr UINT_PTR kDragTimer = kHostTimerDeviceDrag;
 struct DeviceDrag {
     char id[64] = {};
     bool tray = false, held = false, moved = false;
@@ -2372,7 +2372,7 @@ struct DeviceDrag {
 };
 static DeviceDrag drag;
 static uint64_t suppress_until[2];
-static constexpr UINT_PTR kTrayHover = 10;
+static constexpr UINT_PTR kTrayHover = kHostTimerTrayHover;
 static UINT hover_uid;
 static RECT hover_rect;
 

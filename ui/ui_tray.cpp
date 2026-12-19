@@ -11,7 +11,7 @@ namespace octans_ui {
 
 static constexpr UINT kSlotUidBase = 10;
 static constexpr UINT kNotificationUid = 1;
-static constexpr UINT kHostNotificationTimer = 12;
+static constexpr UINT_PTR kHostNotificationTimer = kHostTimerTrayNotification;
 
 /* Stable per-slot GUIDs so Windows 11 permanently remembers taskbar promotion once dragged out of '^' */
 static GUID MakeSlotGuid(uint8_t slot_index) {
@@ -1169,7 +1169,7 @@ static void UpsertTraySlot(
     slot.last_tip[127] = L'\0';
 }
 
-static constexpr UINT_PTR kTrayInitRetryTimer = 11;
+static constexpr UINT_PTR kTrayInitRetryTimer = kHostTimerTrayInitRetry;
 static unsigned retry_left;
 static bool retry_armed;
 

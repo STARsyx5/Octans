@@ -51,6 +51,41 @@ static constexpr UINT WM_APP_SETTINGS_CONTENT     = WM_APP + 20;
 static constexpr UINT WM_APP_DISMISS_FOR_PANEL    = WM_APP + 21;
 static constexpr UINT WM_APP_DEFERRED_BALLOON_CLICK = WM_APP + 22;
 
+/* 所有宿主窗口计时器共用同一编号空间；同键 SetTimer 会替换旧计时器。 */
+enum HostTimerId : UINT_PTR {
+    kHostTimerScanSettle = 2,
+    kHostTimerScanDoneFade = 3,
+    kHostTimerIdleTrim = 4,
+    kHostTimerAutoUpdateBoot = 5,
+    kHostTimerAutoUpdatePoll = 6,
+    kHostTimerScanWatchdog = 7,
+    kHostTimerTaskbarRefresh = 8,
+    kHostTimerDiagSettle = 9,
+    kHostTimerMouseIdle = 10,
+    kHostTimerPanelSnapshot = 11,
+    kHostTimerTrayNotification = 12,
+    kHostTimerTrayInitRetry = 13,
+    kHostTimerTrayHover = 14,
+    kHostTimerDeviceDrag = 15
+};
+
+constexpr UINT_PTR kHostTimerIds[] = {
+    kHostTimerScanSettle, kHostTimerScanDoneFade, kHostTimerIdleTrim,
+    kHostTimerAutoUpdateBoot, kHostTimerAutoUpdatePoll, kHostTimerScanWatchdog,
+    kHostTimerTaskbarRefresh, kHostTimerDiagSettle, kHostTimerMouseIdle,
+    kHostTimerPanelSnapshot, kHostTimerTrayNotification, kHostTimerTrayInitRetry,
+    kHostTimerTrayHover, kHostTimerDeviceDrag
+};
+
+constexpr bool host_timer_ids_unique() {
+    for (size_t i = 0; i < sizeof(kHostTimerIds) / sizeof(kHostTimerIds[0]); ++i)
+        for (size_t j = i + 1; j < sizeof(kHostTimerIds) / sizeof(kHostTimerIds[0]); ++j)
+            if (kHostTimerIds[i] == kHostTimerIds[j]) return false;
+    return true;
+}
+
+static_assert(host_timer_ids_unique(), "宿主窗口计时器编号必须唯一");
+
 enum BatteryDisplayMode : uint8_t {
     DISPLAY_MODE_TRAY_ONLY    = 0, /* System tray only (default) */
     DISPLAY_MODE_TASKBAR_ONLY = 1, /* Taskbar capsule only (tray icons hidden when taskbar is available) */

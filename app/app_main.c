@@ -462,7 +462,7 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
         int due = GetTickCount64() >= app->poll_sched.next_poll_ms;
         /* 唤醒优先只查询当前鼠标；冷启动重试和热插拔仍走各自的发现路径。 */
         if (requests == RESCAN_WAKE && !reload && !due && !recheck) {
-            int status = octans_engine_poll_waking(app->eng);
+            int status = octans_engine_poll_waking(app->eng, app->wake_event);
             if (status == OCTANS_OK) continue;
             if (status == OCTANS_ERR_TIMEOUT) {
                 /* 互斥锁超时后按正常间隔退避，避免持续抢占硬件访问。 */

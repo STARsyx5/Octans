@@ -272,6 +272,7 @@ static const wchar_t * const kStrings[STR_COUNT][UI_LANG_COUNT] = {
     { L"\u81ea\u52a8\u68c0\u67e5\u66f4\u65b0", L"\u81ea\u52d5\u6aa2\u67e5\u66f4\u65b0", L"Auto-check updates", L"\u81ea\u52d5\u30a2\u30c3\u30d7\u30c7\u30fc\u30c8\u78ba\u8a8d", L"\uc790\ub3d9 \uc5c5\ub370\uc774\ud2b8 \ud655\uc778", L"Проверять версии" },
     /* STR_AUTO_UPDATE_DESC */
     { L"每日检查，不自动下载", L"每日檢查，不自動下載", L"Daily check, no downloads", L"毎日確認・自動取得なし", L"매일 확인 · 자동 다운로드 안 함", L"Ежедневно без загрузки" },
+    /* 显示设备种类（可多选）及手动固定设备 */
     { L"显示设备种类（可多选）", L"顯示裝置類型（可多選）", L"Device types (select multiple)", L"表示する機器（複数選択）", L"표시할 기기 (복수 선택)", L"Типы устройств (мультивыбор)" },
     { L"手动固定的设备", L"手動釘選的裝置", L"Manual pins", L"手動で固定した機器", L"수동 고정 기기", L"Закреплённые устройства" },
     { L"未选择设备", L"未選擇裝置", L"No devices selected", L"選択なし", L"선택 없음", L"Нет устройств" },

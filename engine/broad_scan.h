@@ -47,7 +47,7 @@ void octans_broad_format_rule_ini(const octans_hid_info_t *info,
 typedef struct {
     size_t count;
     struct {
-        uint8_t iface;
+        size_t iface;
         octans_device_kind_t kind;
         octans_proto_variant_t variant;
     } hits[OCTANS_MAX_USER_RULES];

@@ -9625,11 +9625,21 @@ static void test_mouse_history(void) {
     live.battery_percent = 83;
     live.power_state = OCTANS_PWR_CHARGING;
     ASSERT_TRUE(octans_mouse_history_save(path, &live, 100001));
+    octans_proto_reading_t overflow = empty;
+    overflow.merge_by_stable_id = 1;
+    ASSERT_TRUE(WritePrivateProfileStringW(L"Mouse", L"24ae:receiver-a", L"4294967297 83 0", path));
+    ASSERT_TRUE(!octans_mouse_history_restore(path, &merge, &overflow, 1000, 100362));
+    ASSERT_TRUE(WritePrivateProfileStringW(L"Mouse", L"24ae:receiver-a", L"100001 83 0", path));
+    overflow = empty;
+    overflow.merge_by_stable_id = 1;
+    ASSERT_TRUE(octans_mouse_history_restore(path, &merge, &overflow, 1000, 100362));
+    ASSERT_EQ_INT(83, overflow.battery_percent);
+    ASSERT_EQ_INT(100001, overflow.cached_at_s);
     octans_merge_apply(&merge, &live, 1, 2000);
     octans_proto_reading_t cached = empty;
     ASSERT_TRUE(octans_mouse_history_restore(NULL, &merge, &cached, 363000, 100362));
     ASSERT_EQ_INT(83, cached.battery_percent);
-    ASSERT_EQ_INT(OCTANS_PWR_UNKNOWN, cached.power_state);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, cached.power_state);
     ASSERT_TRUE(cached.cached_reading && !cached.is_estimated && cached.cached_at_s == 100001);
     ASSERT_TRUE(!octans_mouse_history_save(path, &cached, 100362));
     octans_merge_apply(&merge, &cached, 1, 363000);
@@ -9644,7 +9654,7 @@ static void test_mouse_history(void) {
     ASSERT_EQ_INT(79, recovered.battery_percent);
     ASSERT_EQ_INT(100754, recovered.cached_at_s);
     ASSERT_EQ_INT(755000, recovered.cached_tick_ms);
-    ASSERT_TRUE(recovered.cached_reading && recovered.power_state == OCTANS_PWR_UNKNOWN);
+    ASSERT_TRUE(recovered.cached_reading && recovered.power_state == OCTANS_PWR_CHARGING);
     ASSERT_TRUE(octans_mouse_history_save(path, &live, 100001));
     octans_merge_apply_partial(&merge, &recovered, 902000);
     recovered = empty;
@@ -9742,7 +9752,7 @@ static void test_mouse_history(void) {
     pending = radio;
     ASSERT_TRUE(octans_mouse_prepare_pending(path, &merge, "receiver", &pending, 69500, 101066));
     ASSERT_TRUE(pending.cached_at_s == 101006 && pending.cached_tick_ms == 9500);
-    ASSERT_EQ_INT(OCTANS_PWR_UNKNOWN, pending.power_state);
+    ASSERT_EQ_INT(OCTANS_PWR_DISCHARGING, pending.power_state);
     octans_proto_reading_t next_report = fresh;
     next_report.battery_percent = 86;
     octans_merge_apply_partial(&merge, &next_report, 70000);
@@ -10260,6 +10270,47 @@ static void test_poll_cache_and_instance_identity_regressions(void) {
     ASSERT_EQ_INT(4000, retained.voltage_mv);
     ASSERT_EQ_INT(OCTANS_PWR_CHARGING, retained.power_state);
     ASSERT_TRUE(!octans_merge_retain_mouse(&merge, &retained, 80000u, 75000u));
+
+    /* 同一接收器的两个 HID++ 实例必须按稳定槽位恢复，不能取首槽电量。 */
+    octans_merge_init(&merge);
+    octans_proto_reading_t first_instance = reading;
+    first_instance.battery_percent = 88;
+    first_instance.power_state = OCTANS_PWR_DISCHARGING;
+    strcpy(first_instance.stable_id, "hidpp:046d:c52b:slot1");
+    first_instance.merge_by_stable_id = 1;
+    octans_proto_reading_t second_instance = first_instance;
+    second_instance.battery_percent = 44;
+    second_instance.power_state = OCTANS_PWR_CHARGING;
+    strcpy(second_instance.stable_id, "hidpp:046d:c52b:slot2");
+    octans_proto_reading_t instances[] = {first_instance, second_instance};
+    octans_merge_apply(&merge, instances, 2, 1000);
+    octans_proto_reading_t missing_second = second_instance;
+    missing_second.valid = 0;
+    missing_second.battery_percent = -1;
+    ASSERT_TRUE(octans_merge_retain_mouse(&merge, &missing_second, 2000, 75000));
+    ASSERT_EQ_INT(44, missing_second.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, missing_second.power_state);
+
+    /* 在线占位读数不是新采样，不能清空有效时间、覆盖充电状态或误判休眠。 */
+    octans_proto_reading_t placeholder = second_instance;
+    placeholder.valid = 0;
+    placeholder.link_online = 1;
+    placeholder.battery_percent = -1;
+    placeholder.power_state = OCTANS_PWR_UNKNOWN;
+    octans_merge_apply_partial(&merge, &placeholder, 3000);
+    size_t second_slot = 0;
+    while (second_slot < OCTANS_MAX_DEVICES &&
+           strcmp(merge.slots[second_slot].view.id, second_instance.stable_id)) ++second_slot;
+    ASSERT_TRUE(second_slot < OCTANS_MAX_DEVICES);
+    ASSERT_EQ_INT(44, merge.slots[second_slot].view.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, merge.slots[second_slot].view.power_state);
+    ASSERT_EQ_INT(1000u, merge.slots[second_slot].view.updated_ms);
+    octans_merge_apply(&merge, &placeholder, 1, 4000);
+    ASSERT_EQ_INT(44, merge.slots[second_slot].view.battery_percent);
+    ASSERT_EQ_INT(OCTANS_PWR_CHARGING, merge.slots[second_slot].view.power_state);
+    ASSERT_EQ_INT(1000u, merge.slots[second_slot].view.updated_ms);
+    ASSERT_EQ_INT(1000u, merge.slots[second_slot].last_valid_ms);
+    ASSERT_EQ_INT(4000u, merge.slots[second_slot].last_seen_ms);
     ASSERT_TRUE(octans_mouse_has_result(&reading, 1, "group-a"));
     ASSERT_TRUE(!octans_mouse_has_result(&reading, 1, "group-b"));
     reading.kind = OCTANS_DEV_KEYBOARD;
@@ -10313,6 +10364,36 @@ static void test_poll_cache_and_instance_identity_regressions(void) {
     strcpy(reading.stable_id, "hidpp:11223344");
     octans_hidpp_set_slot_identity(&reading, 2u, 1);
     ASSERT_TRUE(!strcmp(reading.stable_id, "hidpp:11223344"));
+
+    /* 非旧协议槽位回退也必须保留实例身份，不能退化为跨接收器的型号键。 */
+    octans_reading_init(&reading);
+    reading.vid = OCTANS_LOGITECH_VID;
+    reading.pid = 0xC52Bu;
+    octans_hidpp_set_slot_identity(&reading, 3u, 0);
+    ASSERT_TRUE(!strcmp(reading.stable_id, "hidpp:046d:c52b:slot3"));
+    ASSERT_EQ_INT(1, reading.merge_by_stable_id);
+    octans_merge_key(&reading, id, sizeof(id));
+    ASSERT_TRUE(!strcmp(id, reading.stable_id));
+
+    /* G533/G535 预筛选与最终合并沿用同一型号键，保留既有固定 ID 和别名。
+     * hidpp:vid:pid 是 15 字符，不是合并器认定的 8 位 HID++ unitId。 */
+    octans_proto_reading_t headset;
+    octans_reading_init(&headset);
+    headset.vid = OCTANS_LOGITECH_VID;
+    headset.pid = 0x0A66u;
+    headset.kind = OCTANS_DEV_HEADSET;
+    headset.conn = OCTANS_CONN_DONGLE_24G;
+    headset.valid = 1;
+    headset.battery_percent = 73;
+    wcscpy(headset.name, L"Logitech G533");
+    snprintf(headset.stable_id, sizeof(headset.stable_id), "hidpp:%04x:%04x", headset.vid, headset.pid);
+    char headset_id[64];
+    octans_merge_key(&headset, headset_id, sizeof(headset_id));
+    ASSERT_TRUE(!strcmp(headset_id, "dev:046d:logitechg533"));
+    octans_merge_init(&merge);
+    octans_merge_apply(&merge, &headset, 1u, 1500u);
+    ASSERT_EQ_INT(1u, octans_merge_export(&merge, views, 2u));
+    ASSERT_TRUE(!strcmp(views[0].id, headset_id));
 
     /* Misiom 第二台同型号耳机的预筛选不能退化为模型级 ID。 */
     const octans_misiom_device_t *misiom = octans_misiom_match_device_path(
