@@ -10057,6 +10057,28 @@ static void test_input_follow_and_idle(void) {
     unpinned.pinned_count = 0;
     unpinned.visible_count = 1;
     ASSERT_TRUE(!octans_display_has_target(&unpinned, 0, 0));
+    octans_display_scope_t categories = {0};
+    categories.follow_mask = OCTANS_FOLLOW_MOUSE | octans_follow_flag(OCTANS_DEV_HEADSET);
+    ASSERT_TRUE(octans_display_has_target(&categories, 0, 0));
+    ASSERT_TRUE(octans_display_allows(&categories, "active", OCTANS_DEV_MOUSE, 1));
+    ASSERT_TRUE(!octans_display_allows(&categories, "idle", OCTANS_DEV_MOUSE, 0));
+    ASSERT_TRUE(octans_display_allows(&categories, "base", OCTANS_DEV_HEADSET, 0));
+    ASSERT_TRUE(!octans_display_allows(&categories, "buds", OCTANS_DEV_EARBUDS, 0));
+    ASSERT_TRUE(!octans_display_allows(&categories, "key", OCTANS_DEV_KEYBOARD, 1));
+    octans_device_view_t audio = {.battery_percent = 100, .power_state = OCTANS_PWR_DISCHARGING};
+    ASSERT_TRUE(octans_category_visible(categories.follow_mask, OCTANS_DEV_HEADSET, &audio));
+    ASSERT_TRUE(!octans_category_visible(categories.follow_mask, OCTANS_DEV_MOUSE, &audio));
+    audio.power_state = OCTANS_PWR_OFFLINE;
+    ASSERT_TRUE(!octans_category_visible(categories.follow_mask, OCTANS_DEV_HEADSET, &audio));
+    audio.power_state = OCTANS_PWR_SLEEPING;
+    ASSERT_TRUE(!octans_category_visible(categories.follow_mask, OCTANS_DEV_HEADSET, &audio));
+    audio.power_state = OCTANS_PWR_UNKNOWN;
+    audio.battery_percent = -1;
+    ASSERT_TRUE(!octans_category_visible(categories.follow_mask, OCTANS_DEV_HEADSET, &audio));
+    audio.battery_parts = 1;
+    ASSERT_TRUE(octans_category_visible(OCTANS_ALL_KINDS, OCTANS_DEV_EARBUDS, &audio));
+    ASSERT_EQ_INT(0, octans_follow_flag(OCTANS_DEV_UNKNOWN));
+    ASSERT_EQ_INT(0, OCTANS_ALL_KINDS & OCTANS_SHOW_PINS);
     octans_display_scope_t cached_pin = scope;
     strcpy(cached_pin.pinned[0], "hidpp:12345678");
     ASSERT_TRUE(octans_display_allows(&cached_pin, "hidpp:12345678", OCTANS_DEV_UNKNOWN, 0));
@@ -12892,6 +12914,59 @@ static void test_dav3_langtu_and_cloud_flight(void) {
     }
 }
 
+static void test_misiom_aries_hid(void) {
+    octans_hid_info_t iface = {
+        .path = L"aries", .vid = 0x39A5, .pid = 0x3D21, .usage_page = 0xFF90, .usage = 1,
+        .input_len = 64, .output_len = 64
+    };
+    ASSERT_TRUE(octans_misiom_aries_iface(&iface));
+    iface.pid = 0x3D23;
+    ASSERT_TRUE(!octans_misiom_aries_iface(&iface));
+    iface.pid = 0x3FF1;
+    ASSERT_TRUE(!octans_misiom_aries_iface(&iface));
+    iface.pid = 0x3D21;
+    iface.vid = 0x3985;
+    ASSERT_TRUE(!octans_misiom_aries_iface(&iface));
+    iface.vid = 0x39A5;
+    iface.usage_page = 0xFF02;
+    ASSERT_TRUE(!octans_misiom_aries_iface(&iface));
+    iface.usage_page = 0xFF90;
+    iface.usage = 2;
+    ASSERT_TRUE(!octans_misiom_aries_iface(&iface));
+    iface.usage = 1;
+    iface.output_len = 65;
+    ASSERT_TRUE(!octans_misiom_aries_iface(&iface));
+    iface.output_len = 64;
+    iface.input_len = 63;
+    ASSERT_TRUE(!octans_misiom_aries_iface(&iface));
+    iface.input_len = 64;
+    iface.is_bluetooth = 1;
+    ASSERT_TRUE(!octans_misiom_aries_iface(&iface));
+
+    octans_proto_reading_t reading;
+    octans_reading_init(&reading);
+    uint8_t reply[65] = {0x55, 0x70, 67};
+    ASSERT_TRUE(!octans_misiom_parse_aries(NULL, 64, &reading));
+    ASSERT_TRUE(!octans_misiom_parse_aries(reply, 64, NULL));
+    ASSERT_TRUE(!octans_misiom_parse_aries(reply, 3, &reading));
+    ASSERT_TRUE(!octans_misiom_parse_aries(reply, 65, &reading));
+    reply[1] = 0x65;
+    ASSERT_TRUE(!octans_misiom_parse_aries(reply, 64, &reading));
+    reply[1] = 0x70;
+    reply[2] = 101;
+    ASSERT_TRUE(!octans_misiom_parse_aries(reply, 64, &reading));
+    reply[2] = 0;
+    ASSERT_TRUE(octans_misiom_parse_aries(reply, 64, &reading));
+    ASSERT_TRUE(reading.valid && reading.battery_percent == 0);
+    reply[2] = 67;
+    ASSERT_TRUE(octans_misiom_parse_aries(reply, 64, &reading));
+    ASSERT_TRUE(reading.valid && reading.battery_percent == 67);
+    ASSERT_TRUE(!strcmp(reading.source_tag, "misiom_aries"));
+    reply[2] = 100;
+    ASSERT_TRUE(octans_misiom_parse_aries(reply, 64, &reading));
+    ASSERT_EQ_INT(100, reading.battery_percent);
+}
+
 static void test_misiom_m720_and_atk_a9pro(void) {
     octans_proto_reading_t r;
 
@@ -14465,6 +14540,55 @@ static void test_isolated_receivers(void) {
     ASSERT_TRUE(!octans_proto_parse_vgn_kc2_battery(battery, 64, &reading));
 }
 
+static void test_lunafury_mouse(void) {
+    const uint16_t products[] = {0x0084u, 0x0054u, 0x0033u, 0x0032u};
+    char ids[4][64];
+    octans_hid_info_t info = {
+        .vid = 0x373Eu, .interface_num = 2, .usage_page = 0xFFFFu, .feature_len = 65,
+        .manufacturer = L"Luna33", .product = L"TYPE33ES"
+    };
+    for (size_t pos = 0; pos < 4; ++pos) {
+        info.pid = products[pos];
+        int wired = (int)(pos % 2);
+        const proto_entry_t *entry = octans_proto_preferred_mouse(&info);
+        ASSERT_TRUE(entry != NULL);
+        if (!entry) return;
+        ASSERT_EQ_INT(VAR_SINO_LUNAFURY, entry->variant);
+        ASSERT_EQ_INT(VAR_SINO_LUNAFURY, first_matching_variant_two_pass(&info));
+        ASSERT_TRUE(octans_proto_skip_generic_iface(&info));
+        octans_proto_reading_t reading;
+        octans_proto_init_reading_from_entry(entry, &info, &reading);
+        ASSERT_TRUE(!wcscmp(reading.name, pos < 2 ? L"LUNA33 EVO" : L"LUNA33"));
+        ASSERT_EQ_INT(wired ? OCTANS_CONN_WIRED : OCTANS_CONN_DONGLE_24G, reading.conn);
+        ASSERT_EQ_INT(OCTANS_DEV_MOUSE, reading.kind);
+        uint8_t reply[65] = {0, 0xA1, 0, 2, 2, 0, 0x83, 0, 0x64};
+        if (wired) reply[3] = 0;
+        ASSERT_TRUE(octans_proto_parse_oyrein(reply, sizeof(reply), &reading));
+        ASSERT_EQ_INT(100, reading.battery_percent);
+        octans_merge_key(&reading, ids[pos], sizeof(ids[pos]));
+    }
+    ASSERT_TRUE(!strcmp(ids[0], ids[1]));
+    ASSERT_TRUE(!strcmp(ids[2], ids[3]));
+    ASSERT_TRUE(strcmp(ids[0], ids[2]) != 0);
+    info.pid = 0x0084u;
+    info.interface_num = 1;
+    ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+    info.interface_num = 2;
+    info.feature_len = 64;
+    ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+    info.feature_len = 65;
+    info.usage = 1;
+    ASSERT_TRUE(!octans_proto_preferred_mouse(&info));
+    info.usage = 0;
+    info.is_bluetooth = 1;
+    ASSERT_EQ_INT(-1, first_matching_variant_two_pass(&info));
+    info.is_bluetooth = 0;
+    info.pid = 0x0086u;
+    ASSERT_EQ_INT(VAR_SINO_OYREIN_PONG_ZERO, first_matching_variant_two_pass(&info));
+    info.pid = 0x001Cu;
+    ASSERT_EQ_INT(VAR_SINO_65B, first_matching_variant_two_pass(&info));
+}
+
 static void test_oyrein_pong_zero_connection_validation(void) {
     octans_hid_info_t info = {0};
     info.vid = 0x373Eu;
@@ -15091,6 +15215,7 @@ int main(void) {
     test_keychron_k3pro_beacon();
     test_v212_issues_batch();
     test_hi75_wired_no_flicker_and_k98_nibble();
+    test_misiom_aries_hid();
     test_misiom_m720_and_atk_a9pro();
     test_monka_mk6075pro_24g();
     test_eweadn_smart875();
@@ -15102,6 +15227,7 @@ int main(void) {
     test_receiver_interfaces_212_217_222_223();
     test_darmoshark_ff30();
     test_rainy75_bus_merge();
+    test_lunafury_mouse();
     test_oyrein_pong_zero_connection_validation();
     test_atk_scyrox_receivers_strict_validation();
     test_falcon_3_receiver();

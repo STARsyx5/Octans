@@ -6,6 +6,8 @@
 #include <wchar.h>
 
 #include "octans_core.h"
+#include "octans_input.h"
+#include "../engine/misiom.h"
 #include "../engine/device_history.h"
 #include "../engine/family_request.h"
 #include "../engine/broad_scan.h"
@@ -35,6 +37,7 @@ static char keyboard_id[64];
 static char events[64];
 static size_t used, final_count, preview_count;
 static HANDLE stop;
+static int simulate_headset;
 
 static void record(char event) {
     if (used + 1 < sizeof(events)) events[used++] = event;
@@ -76,9 +79,19 @@ int __wrap_octans_proto_query_iface_ex(const proto_entry_t *p, const octans_hid_
     return 1;
 }
 
-size_t __wrap_octans_misiom_poll_all(const octans_merge_state_t *s, octans_proto_reading_t *r, size_t n,
-                                    octans_select_fn selected, void *ctx) {
-    (void)s; (void)r; (void)n; (void)selected; (void)ctx; return 0;
+size_t __wrap_octans_misiom_poll_all(const octans_merge_state_t *s, const octans_hid_info_t *ifaces,
+                                    size_t iface_count, int *group_hit, octans_proto_reading_t *r,
+                                    size_t n, octans_select_fn selected, void *ctx) {
+    (void)s; (void)ifaces; (void)iface_count; (void)group_hit;
+    if (!simulate_headset || !n) return 0;
+    const wchar_t *path = L"\\\\?\\usb#vid_3a95&pid_3ee3&mi_00#7&1234#{50894fa4-9206-4a91-8728-cf6f268f271d}\\Control";
+    const octans_misiom_device_t *model = octans_misiom_match_device_path(path, 0, NULL);
+    if (!model) return 0;
+    octans_misiom_init_reading(model, path, r);
+    if (selected && !selected(ctx, r->stable_id)) return 0;
+    record('H');
+    const uint8_t reply[] = {0x87, 76};
+    return octans_misiom_parse_battery(reply, sizeof(reply), r);
 }
 size_t __wrap_octans_airpods_poll_selected(octans_proto_reading_t *r, size_t n, uint64_t now,
                                            octans_select_fn selected, void *ctx) {
@@ -89,12 +102,12 @@ size_t __wrap_octans_xinput_enumerate_except_selected(octans_xinput_battery_t *r
     (void)r; (void)n; (void)skip; (void)selected; (void)ctx; return 0;
 }
 size_t __wrap_octans_bt_enumerate_selected(octans_bt_battery_t *out, size_t n,
-                                           octans_select_fn selected, void *ctx) {
-    (void)selected; (void)ctx;
+                                           octans_bt_select_fn selected, void *ctx) {
     if (g435_level && n) {
         out[0] = (octans_bt_battery_t){.name=L"G435 Bluetooth Gaming Headset",
             .mac="001122334455", .battery_percent=(int8_t)g435_level, .has_audio_service=1,
             .is_connected=1, .has_property=1, .is_handsfree=1, .class_of_device=0x240404};
+        if (selected && !selected(ctx, out[0].mac, OCTANS_DEV_HEADSET)) return 0;
         return 1;
     }
     record('T');
@@ -552,6 +565,36 @@ static void test_g435(void) {
     octans_engine_destroy(eng);
 }
 
+static void test_display_categories(void) {
+    octans_config_t config = {0};
+    octans_engine_t *engine = octans_engine_create(&config);
+    octans_display_scope_t scope = {.follow_mask = octans_follow_flag(OCTANS_DEV_HEADSET)};
+    simulate_headset = 1;
+    present = ARRAYSIZE(devices);
+    mouse = first = second = 48;
+    used = 0;
+    CHECK(octans_engine_set_display(engine, &scope) > 0);
+    CHECK(!octans_engine_poll_background(engine, 1));
+    CHECK(!strcmp(events, "HT"));
+    octans_device_view_t views[4];
+    CHECK(octans_engine_get_devices(engine, views, 4) == 1);
+    CHECK(views[0].kind == OCTANS_DEV_HEADSET && views[0].battery_percent == 76);
+    CHECK(!strncmp(views[0].id, "misiom:3a95:3ee3:", 17));
+    scope.hidden_count = 1;
+    strcpy(scope.hidden[0], views[0].id);
+    used = 0;
+    CHECK(octans_engine_set_display(engine, &scope) > 0);
+    CHECK(!octans_engine_poll_background(engine, 1));
+    CHECK(!strcmp(events, "T"));
+    scope.follow_mask = 0;
+    used = 0;
+    CHECK(octans_engine_set_display(engine, &scope) < 0);
+    CHECK(!octans_engine_poll_background(engine, 1));
+    CHECK(!used);
+    simulate_headset = 0;
+    octans_engine_destroy(engine);
+}
+
 int main(void) {
     wchar_t tmp[MAX_PATH], root[MAX_PATH], dir[MAX_PATH], ini[MAX_PATH];
     /* 隔离配置放在当前工作目录，避免系统临时目录策略阻止测试启动。 */
@@ -573,6 +616,7 @@ int main(void) {
     test_auto(dir);
     test_g435();
     test_a7_dock();
+    test_display_categories();
     octans_hid_set_stop_event(NULL);
     CloseHandle(stop);
     DeleteFileW(ini);

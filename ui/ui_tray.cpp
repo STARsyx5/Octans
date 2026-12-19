@@ -1261,7 +1261,7 @@ void TraySyncAll(
     const octans_device_view_t *matched[MAX_DEVICES];
     size_t matched_count = 0;
     UiState &st = GetState();
-    for (size_t p = 0; p < pinned_count; ++p) {
+    for (size_t p = 0; (st.follow_mask & OCTANS_SHOW_PINS) && p < pinned_count; ++p) {
         if (!pinned_ids[p][0]) continue;
         for (size_t i = 0; i < count; ++i) {
             if (strcmp(devices[i].id, pinned_ids[p]) == 0) {
@@ -1284,6 +1284,12 @@ void TraySyncAll(
         int index = octans_follow_index_with_kinds(devices, st.raw_kinds, count,
                                                    OCTANS_DEV_KEYBOARD, st.active_keyboard);
         if (index >= 0) matched[matched_count++] = &devices[index];
+    }
+    for (int kind = OCTANS_DEV_HEADSET; kind <= OCTANS_DEV_OTHER; ++kind) {
+        for (size_t index = 0; index < count && matched_count < MAX_DEVICES; ++index) {
+            if (st.raw_kinds[index] == kind && octans_category_visible(st.follow_mask, st.raw_kinds[index], &devices[index]))
+                matched[matched_count++] = &devices[index];
+        }
     }
     const bool want_taskbar = (st.display_mode != DISPLAY_MODE_TRAY_ONLY && st.taskbar_display[0] != L'\0');
 
@@ -1663,6 +1669,8 @@ static bool EnsureNotificationSlot() {
             del.uFlags = NIF_GUID;
             del.guidItem = fresh.guid;
             Shell_NotifyIconW(NIM_DELETE, &del);
+            del.uFlags = 0;
+            Shell_NotifyIconW(NIM_DELETE, &del);
             nid.uFlags &= ~static_cast<UINT>(NIF_GUID);
             ok = Shell_NotifyIconW(NIM_ADD, &nid);
             fresh.use_guid = false;
@@ -1899,6 +1907,8 @@ void TrayOnBalloonEvent(UINT tray_uid, UINT event) {
     }
     /* 从未展示就隐藏通常来自免打扰或系统抑制；保留后续重试，不能锁存。 */
     g_pending_balloon.hidden = true;
+    if (!SetTimer(g_tray.host_hwnd, kHostNotificationTimer, 30000u, NotificationRetryProc))
+        TrayCancelPendingBalloon();
 }
 
 } /* namespace octans_ui */

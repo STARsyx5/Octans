@@ -649,7 +649,7 @@ void octans_bt_verify_candidate(octans_bt_battery_t *item, octans_bt_evidence_t 
 
 static size_t bt_enumerate_internal(octans_bt_battery_t *out, size_t max_count,
                                     octans_bt_evidence_t *evidence, const char *target,
-                                    octans_select_fn selected, void *ctx) {
+                                    octans_bt_select_fn selected, void *ctx) {
     if (!out || max_count == 0) return 0;
 
     bt_pnp_group_t *groups = (bt_pnp_group_t *)calloc(OCTANS_BT_MAX_GROUPS, sizeof(*groups));
@@ -687,25 +687,36 @@ static size_t bt_enumerate_internal(octans_bt_battery_t *out, size_t max_count,
 
             char mac[16];
             octans_bt_extract_mac(inst_id, mac);
-            /* 诊断必须覆盖显示范围之外的候选，不能套用显示筛选。 */
+            bt_pnp_group_t *group = mac[0] ? find_or_add_group(groups, &gcount, mac, inst_id) : NULL;
+            int wanted = 1;
             if (!evidence && selected) {
                 char id[64], instance[256];
                 if (!mac[0]) octans_wide_to_utf8(inst_id, instance, sizeof(instance));
                 snprintf(id, sizeof(id), "bt:%.58s", mac[0] ? mac : instance);
-                if (!selected(ctx, id)) continue;
+                wanted = selected(ctx, id, OCTANS_DEV_UNKNOWN);
+                if (!wanted) {
+                    wchar_t name[64];
+                    read_devnode_name(hdev, &info, name);
+                    int handsfree = contains_nocase(name, L"hands-free") || contains_nocase(name, L"handsfree") ||
+                                    contains_nocase(name, L"免提");
+                    octans_device_kind_t kind = octans_bt_infer_kind(
+                        group && group->root_name[0] ? group->root_name : name,
+                        group ? group->class_of_device : 0, handsfree, group && group->has_audio_service);
+                    wanted = selected(ctx, id, kind);
+                }
             }
 
             DEVPROPTYPE ptype = 0;
             uint8_t bat_val = 0;
             DWORD need = 0;
-            BOOL has_bat = SetupDiGetDevicePropertyW(
+            BOOL has_bat = wanted && SetupDiGetDevicePropertyW(
                 hdev, &info, &OCTANS_DEVPKEY_BT_BATTERY, &ptype, &bat_val, 1, &need, 0);
             int got_bat = (has_bat && ptype == DEVPROP_TYPE_BYTE) ? 1 : 0;
 
             /* Skip non-MAC nodes unless they directly carry DEVPKEY_Bluetooth_Battery */
             if (!mac[0] && !got_bat) continue;
 
-            bt_pnp_group_t *g = find_or_add_group(groups, &gcount, mac, inst_id);
+            bt_pnp_group_t *g = group ? group : find_or_add_group(groups, &gcount, mac, inst_id);
             if (!g) continue;
             if (evidence && !g->container) {
                 static const DEVPROPKEY key = {
@@ -849,7 +860,7 @@ size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_
 }
 
 size_t octans_bt_enumerate_selected(octans_bt_battery_t *out, size_t max_count,
-                                    octans_select_fn selected, void *ctx) {
+                                    octans_bt_select_fn selected, void *ctx) {
     return bt_enumerate_internal(out, max_count, NULL, NULL, selected, ctx);
 }
 

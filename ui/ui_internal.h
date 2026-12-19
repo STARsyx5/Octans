@@ -426,7 +426,7 @@ struct UiState : DisplayPrefs {
     /* Multi-device tray pinning: user can pin any number of devices simultaneously. */
     char pinned_ids[MAX_DEVICES][64] = {};
     size_t pinned_count = 0;
-    unsigned follow_mask = 0;
+    unsigned follow_mask = OCTANS_SHOW_PINS;
     char active_mouse[64] = {};
     octans_device_view_t last_mouse = {};
     char active_keyboard[64] = {};

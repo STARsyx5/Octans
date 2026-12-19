@@ -1298,7 +1298,8 @@ static void restrict_groups(octans_engine_t *eng, int *group_hit) {
         }
         if (!eng->display_enabled || eng->scope.panel_open || group_hit[pos]) continue;
         if (info->vid == OCTANS_LOGITECH_VID && info->pid != 0x0B1Cu && info->pid != 0x0AF7u) {
-            int keep = (current && (eng->scope.follow_mask & OCTANS_FOLLOW_MOUSE)) ||
+            int keep = (eng->scope.follow_mask & OCTANS_NON_INPUT_KINDS) ||
+                       (current && (eng->scope.follow_mask & OCTANS_FOLLOW_MOUSE)) ||
                        (active_keyboard_group(eng, info->group_key) && (eng->scope.follow_mask & OCTANS_FOLLOW_KEYBOARD)) ||
                        scope_has_prefix(eng, "hidpp:") || scope_has_prefix(eng, "hidpp10:") ||
                        scope_has_prefix(eng, "dev:046d:");
@@ -1676,7 +1677,15 @@ static int affected_slot(const octans_engine_t *eng, const octans_device_slot_t 
     return 0;
 }
 
-static int selected_id(void *ctx, const char *id) {
+static int select_headset(void *ctx, const char *id) {
+    return allow_device(ctx, id, OCTANS_DEV_HEADSET, 0);
+}
+
+static int select_gamepad(void *ctx, const char *id) {
+    return allow_device(ctx, id, OCTANS_DEV_GAMEPAD, 0);
+}
+
+static int select_bluetooth(void *ctx, const char *id, octans_device_kind_t kind) {
     octans_engine_t *eng = ctx;
     if (!eng->display_enabled) return 1;
     char mouse_id[64];
@@ -1688,10 +1697,12 @@ static int selected_id(void *ctx, const char *id) {
         const char *active = active_mouse_group(eng);
         return allow_device(eng, id, slot->view.kind, active && !strcmp(slot->input_group, active));
     }
-    /* 缓存已被完整扫描清理时，固定目标仍须能够重新进入协议发现流程。 */
-    if (octans_id_listed(eng->scope.pinned, eng->scope.pinned_count, id))
-        return allow_device(eng, id, OCTANS_DEV_UNKNOWN, 0);
-    return allow_device(eng, id, !strcmp(eng->scope.keyboard, id) ? OCTANS_DEV_KEYBOARD : OCTANS_DEV_UNKNOWN, 0);
+    if (!strcmp(eng->scope.keyboard, id)) kind = OCTANS_DEV_KEYBOARD;
+    return allow_device(eng, id, kind, 0);
+}
+
+static int select_apple(void *ctx, const char *id) {
+    return select_bluetooth(ctx, id, OCTANS_DEV_HEADSET) || select_bluetooth(ctx, id, OCTANS_DEV_EARBUDS);
 }
 
 int octans_engine_poll_waking(octans_engine_t *eng) {
@@ -1838,8 +1849,11 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     memset(eng->mouse_failed, 0, sizeof(eng->mouse_failed));
     int discover = !eng->display_enabled || eng->scope.panel_open;
     char mouse_id[64];
-    int bluetooth = scope_has_prefix(eng, "bt:") || scope_has_prefix(eng, "apple:") || bluetooth_mouse_id(eng, mouse_id);
-    if (!bluetooth && octans_ble_active()) octans_ble_stop();
+    unsigned categories = eng->scope.follow_mask & OCTANS_NON_INPUT_KINDS;
+    int apple = scope_has_prefix(eng, "bt:") || scope_has_prefix(eng, "apple:") ||
+                (categories & (octans_follow_flag(OCTANS_DEV_HEADSET) | octans_follow_flag(OCTANS_DEV_EARBUDS)));
+    int bluetooth = apple || categories || bluetooth_mouse_id(eng, mouse_id);
+    if (!apple && octans_ble_active()) octans_ble_stop();
     if (!has_display_target(eng)) {
         octans_engine_stop_barracuda(eng);
         for (size_t index = 0; index < OCTANS_MAX_DEVICES; ++index)
@@ -1984,7 +1998,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
         h9_claimed |= group_hit[i];
         group_hit[i] = 1;
     }
-    if (h9_present && !h9_claimed && rcount < 64 && selected_id(eng, "dev:054c:sonyinzoneh9h7") &&
+    if (h9_present && !h9_claimed && rcount < 64 && select_headset(eng, "dev:054c:sonyinzoneh9h7") &&
         octans_h9_poll(&readings[rcount])) {
         for (size_t i = 0; i < eng->iface_count; ++i)
             if (eng->ifaces[i].vid == 0x054Cu && eng->ifaces[i].pid == 0x0E53u && !eng->ifaces[i].is_bluetooth)
@@ -1995,18 +2009,11 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     if (scan_invalid(eng)) goto interrupted;
     if (previewing) preview_live(eng, readings, rcount, &shown);
     /* Misiom XMOS/JXi wireless headsets (Aries Pro / Aries Ultra / Alpha Pro / Scorpio) */
-    if (rcount < 64 && (scope_has_prefix(eng, "misiom:") || scope_has_prefix(eng, "dev:39a5:") ||
+    if (rcount < 64 && ((categories & octans_follow_flag(OCTANS_DEV_HEADSET)) ||
+                        scope_has_prefix(eng, "misiom:") || scope_has_prefix(eng, "dev:39a5:") ||
                         scope_has_prefix(eng, "dev:3206:") || scope_has_prefix(eng, "dev:3a95:"))) {
-        size_t m_start = rcount;
-        rcount += octans_misiom_poll_all(schedule, readings + rcount, 64u - rcount, selected_id, eng);
-        for (size_t m = m_start; m < rcount; ++m) {
-            for (size_t i = 0; i < eng->iface_count; ++i) {
-                if (eng->ifaces[i].vid == readings[m].vid &&
-                    eng->ifaces[i].pid == readings[m].pid) {
-                    group_hit[i] = 1;
-                }
-            }
-        }
+        rcount += octans_misiom_poll_all(schedule, eng->ifaces, eng->iface_count, group_hit,
+                                         readings + rcount, 64u - rcount, select_headset, eng);
     }
 
     if (previewing) preview_live(eng, readings, rcount, &shown);
@@ -2382,14 +2389,19 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
      * on priority instead of showing the coarse system value twice. */
     if (poll_cancelled(eng)) goto cancelled;
     service_rapoo_scan(eng, &rapoo_scan, 0);
-    if (bluetooth && rcount < 64) {
-        rcount += octans_airpods_poll_selected(readings + rcount, 64u - rcount, GetTickCount64(), selected_id, eng);
+    if (apple && rcount < 64) {
+        size_t start = rcount;
+        size_t found = octans_airpods_poll_selected(readings + start, 64u - start, GetTickCount64(), select_apple, eng);
+        for (size_t index = start; index < start + found; ++index) {
+            if (!allow_reading(eng, &readings[index])) continue;
+            readings[rcount++] = readings[index];
+        }
     }
 
     if (scan_invalid(eng)) goto interrupted;
     /* Family 16: Windows Bluetooth DEVPKEY_Bluetooth_Battery */
     octans_bt_battery_t bts[OCTANS_MAX_BT_DEVICES];
-    size_t bt_count = bluetooth ? octans_bt_enumerate_selected(bts, OCTANS_MAX_BT_DEVICES, selected_id, eng) : 0;
+    size_t bt_count = bluetooth ? octans_bt_enumerate_selected(bts, OCTANS_MAX_BT_DEVICES, select_bluetooth, eng) : 0;
     for (size_t i = 0; i < bt_count && rcount < 64; ++i) {
         octans_proto_reading_t r;
         octans_reading_init(&r);
@@ -2438,7 +2450,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
             snprintf(r.stable_id, sizeof(r.stable_id), "bt:%.*s", 58, inst_utf8);
         }
         snprintf(r.source_tag, sizeof(r.source_tag), "bt_devpkey");
-        readings[rcount++] = r;
+        if (select_bluetooth(eng, r.stable_id, r.kind)) readings[rcount++] = r;
     }
 
     if (scan_invalid(eng)) goto interrupted;
@@ -2447,8 +2459,9 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     unsigned skip_slots = 0;
     for (unsigned slot = 0; slot < OCTANS_MAX_XINPUT_SLOTS; ++slot)
         if (octans_merge_deferred(schedule, "xinput", slot)) skip_slots |= 1u << slot;
-    size_t x_count = scope_has_prefix(eng, "xinput:") ?
-        octans_xinput_enumerate_except_selected(xdevs, OCTANS_MAX_XINPUT_SLOTS, skip_slots, selected_id, eng) : 0;
+    int gamepads = (categories & octans_follow_flag(OCTANS_DEV_GAMEPAD)) || scope_has_prefix(eng, "xinput:");
+    size_t x_count = gamepads ?
+        octans_xinput_enumerate_except_selected(xdevs, OCTANS_MAX_XINPUT_SLOTS, skip_slots, select_gamepad, eng) : 0;
     for (size_t i = 0; i < x_count && rcount < 64; ++i) {
         octans_proto_reading_t r;
         octans_reading_init(&r);
@@ -2468,7 +2481,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     }
 
     if (octans_hid_paused() || scan_invalid(eng)) goto interrupted;
-    if (!x_count && !skip_slots && rcount < 64 && scope_has_prefix(eng, "xinput:"))
+    if (!x_count && !skip_slots && rcount < 64 && gamepads)
         poll_gamepad_fallback(eng, group_hit, readings, &rcount);
     if (previewing) preview_live(eng, readings, rcount, &shown);
     octans_broad_pending_t pending = {0};

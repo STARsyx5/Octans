@@ -373,6 +373,7 @@ struct DropdownItem {
     wchar_t label[96] = {};
     wchar_t meta[48] = {};
     wchar_t value[CCHDEVICENAME] = {};
+    unsigned toggle_mask = 0;
     bool selected = false;
 };
 
@@ -383,7 +384,7 @@ struct DropdownPopupState {
     UINT dpi = 96;
     float logical_w = 244.0f;
     float logical_h = 44.0f;
-    const DropdownItem *items = nullptr;
+    DropdownItem *items = nullptr;
     int count = 0;
     int hover_index = -1;
     int chosen_index = -1;
@@ -555,6 +556,19 @@ static void DismissDropdown(DropdownPopupState &d, bool outside_owner) {
     }
 }
 
+static void ChooseDropdownItem(DropdownPopupState &popup, int index) {
+    auto &item = popup.items[index];
+    if (!item.toggle_mask) {
+        popup.chosen_index = index;
+        DismissDropdown(popup, false);
+        return;
+    }
+    ActionSetFollowMode(GetState().follow_mask ^ item.toggle_mask);
+    item.selected = (GetState().follow_mask & item.toggle_mask) != 0;
+    InvalidateRect(popup.hwnd, nullptr, FALSE);
+    InvalidateRect(popup.owner, nullptr, FALSE);
+}
+
 static LRESULT CALLBACK DropdownWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto *d = reinterpret_cast<DropdownPopupState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
@@ -606,8 +620,7 @@ static LRESULT CALLBACK DropdownWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 float dy = static_cast<float>(static_cast<short>(HIWORD(lp))) / scale;
                 int hz = HitTestDropdown(*d, dx, dy);
                 if (hz >= 0 && hz < d->count) {
-                    d->chosen_index = hz;
-                    DismissDropdown(*d, false);
+                    ChooseDropdownItem(*d, hz);
                 }
             }
             return 0;
@@ -629,8 +642,7 @@ static LRESULT CALLBACK DropdownWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     return 0;
                 }
                 if ((wp == VK_RETURN || wp == VK_SPACE) && d->hover_index >= 0 && d->hover_index < d->count) {
-                    d->chosen_index = d->hover_index;
-                    DismissDropdown(*d, false);
+                    ChooseDropdownItem(*d, d->hover_index);
                     return 0;
                 }
             }
@@ -693,7 +705,7 @@ static LRESULT CALLBACK DropdownWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 static int ShowSettingsDropdown(
     SettingsState &s,
     const D2D1_RECT_F &trigger_rc,
-    const DropdownItem *items,
+    DropdownItem *items,
     int count,
     bool *out_outside_owner
 ) {
@@ -1056,26 +1068,39 @@ static void ShowTaskbarMonitorDropdown(SettingsState &s) {
     }
 }
 
-static const wchar_t *FollowLabel(unsigned mode) {
-    switch (mode) {
-        case OCTANS_FOLLOW_MOUSE: return Tr(STR_KIND_MOUSE);
-        case OCTANS_FOLLOW_KEYBOARD: return Tr(STR_KIND_KEYBOARD);
-        case OCTANS_FOLLOW_MOUSE | OCTANS_FOLLOW_KEYBOARD: return Tr(STR_FOLLOW_BOTH);
-        default: return Tr(STR_FOLLOW_OFF);
+static constexpr StrId kDisplayChoices[] = {
+    STR_KIND_MOUSE, STR_KIND_KEYBOARD, STR_KIND_HEADSET, STR_KIND_EARBUDS, STR_KIND_GAMEPAD,
+    STR_KIND_STYLUS, STR_KIND_SPEAKER, STR_KIND_OTHER, STR_MANUAL_PINS
+};
+
+static void FollowLabel(unsigned mask, wchar_t (&label)[128]) {
+    unsigned count = 0;
+    for (unsigned index = 0; index < ARRAYSIZE(kDisplayChoices); ++index) {
+        if (!(mask & (1u << index))) continue;
+        if (count < 2) {
+            if (count) wcscat(label, L" + ");
+            wcsncat(label, Tr(kDisplayChoices[index]), 54);
+        }
+        ++count;
     }
+    if (!count) wcsncpy(label, Tr(STR_NO_SELECTION), 127);
+    if (count > 2) _snwprintf(label + wcslen(label), 15, L" +%u", count - 2);
 }
 
 static void ShowFollowDropdown(SettingsState &s) {
     if (s.id[0]) return;
-    DropdownItem items[4] = {};
-    for (unsigned mode = 0; mode < ARRAYSIZE(items); ++mode) {
-        wcsncpy(items[mode].label, FollowLabel(mode), ARRAYSIZE(items[mode].label) - 1);
-        items[mode].selected = GetState().follow_mask == mode;
+    DropdownItem items[ARRAYSIZE(kDisplayChoices)] = {};
+    for (unsigned index = 0; index < ARRAYSIZE(items); ++index) {
+        auto &item = items[index];
+        item.toggle_mask = 1u << index;
+        wcsncpy(item.label, Tr(kDisplayChoices[index]), ARRAYSIZE(item.label) - 1);
+        if (item.toggle_mask & OCTANS_INPUT_KINDS)
+            wcsncpy(item.meta, Tr(STR_ACTIVE_INPUT), ARRAYSIZE(item.meta) - 1);
+        item.selected = (GetState().follow_mask & item.toggle_mask) != 0;
     }
     s.open_dropdown_hit = SET_HIT_FOLLOW_INPUT;
     bool outside = false;
     int chosen = ShowSettingsDropdown(s, s.rc_follow_input, items, ARRAYSIZE(items), &outside);
-    if (chosen >= 0) ActionSetFollowMode(static_cast<unsigned>(chosen));
     if (outside && chosen < 0) {
         DismissSettings(s);
     } else if (!s.done && s.hwnd) {
@@ -1568,8 +1593,9 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                 b->SetColor(div_col);
                 rt->DrawLine(MakePt(s.rc_gen_card.left + 12.0f, follow_divider),
                              MakePt(s.rc_gen_card.right - 12.0f, follow_divider), b.Get(), 1.0f);
-                draw_dropdown_row(s.rc_follow_input, SET_HIT_FOLLOW_INPUT,
-                                  Tr(STR_FOLLOW_INPUT), FollowLabel(st.follow_mask));
+                wchar_t selection[128] = {};
+                FollowLabel(st.follow_mask, selection);
+                draw_dropdown_row(s.rc_follow_input, SET_HIT_FOLLOW_INPUT, Tr(STR_FOLLOW_INPUT), selection);
             }
 
             if (s.nebula_pos > 0) {

@@ -6296,12 +6296,23 @@ int octans_proto_parse_indep(const uint8_t *buf,
 
 /* ---- Live interface matcher & runner ---- */
 
+static int xvi_mouse_variant(uint16_t pid) {
+    switch (pid) {
+    case 0x0085u: case 0x0086u: return VAR_SINO_OYREIN_PONG_ZERO;
+    case 0x0032u: case 0x0033u: case 0x0054u: case 0x0084u: return VAR_SINO_LUNAFURY;
+    default: return 0;
+    }
+}
+
+static int is_xvi_mouse(int variant) {
+    return variant == VAR_SINO_OYREIN_PONG_ZERO || variant == VAR_SINO_LUNAFURY;
+}
+
 int octans_proto_skip_generic(uint16_t vid, uint16_t pid) {
     /* #216: ZHOU without output 55 has no alternative battery query.
      * #203: G435 0ACB has an audio/firmware interface, not the 0ADF path. */
     if ((vid == 0x372Eu && pid == 0x10BBu) || (vid == 0x046Du && pid == 0x0ACBu)) return 1;
     if (vid == 0x373Bu && pid == 0x1303u) return 1;
-    if (vid == 0x373Eu && (pid == 0x0085u || pid == 0x0086u)) return 1;
     if (octans_rapoo_v2_push(vid, pid)) return 1;
     /* #169: the FF02 lighting dock also fits broad discovery templates.
      * Keep shared HX receivers and #171 on their exact queries even on timeout. */
@@ -6311,7 +6322,7 @@ int octans_proto_skip_generic(uint16_t vid, uint16_t pid) {
     if (vid == 0x24AEu && (pid == 0x1914u || pid == 0x1460u || pid == 0x4660u)) return 1;
     if (vid == 0x395Au) return octans_scyrox_mouse_pid(vid, pid) != 0;
     if (vid == 0x373Bu && (pid == 0x1303u || pid == 0x124Fu || pid == 0x132Au)) return 1;
-    if (vid == 0x373Eu) return pid == 0x0085u || pid == 0x0086u;
+    if (vid == 0x373Eu) return xvi_mouse_variant(pid) != 0;
     if (vid == 0x0B05u && pid == 0x1B84u) return 1;
     if (vid == 0x5253u && pid == 0x1140u) return 1;
     /* MCHOSE V9 Turbo+ charging dock (3837:6008) uses Report 0 / 0xAA dock frames.
@@ -6671,7 +6682,7 @@ const proto_entry_t *octans_proto_preferred_mouse(const octans_hid_info_t *info)
     for (size_t index = 0; index < g_protocols_count; ++index) {
         const proto_entry_t *entry = &g_protocols[index];
         if (entry->kind != OCTANS_DEV_MOUSE) continue;
-        if (entry->variant != VAR_SINO_OYREIN_PONG_ZERO && entry->variant != VAR_ATK_COMPX_8K &&
+        if (!is_xvi_mouse(entry->variant) && entry->variant != VAR_ATK_COMPX_8K &&
             entry->variant != VAR_ATK_PHANTOM_8K && entry->variant != VAR_SCYROX_CARD &&
             entry->variant != VAR_INDEP_VGN_KC2 && !(falcon && entry->variant == VAR_INDEP_VGN_LDMS) &&
             !(rapoo && entry->variant == VAR_RAPOO_MOUSE_R7) &&
@@ -6689,8 +6700,10 @@ int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *
     uint16_t u   = octans_dec16(e->usage, 4u);
     if (vid != 0xFFFFu && vid != info->vid) return 0;
     if (pid != 0xFFFFu && pid != info->pid) return 0;
-    if (info->vid == 0x373Eu && (info->pid == 0x0085u || info->pid == 0x0086u) &&
-        e->variant != VAR_SINO_OYREIN_PONG_ZERO) return 0;
+    if (info->vid == 0x373Eu) {
+        int variant = xvi_mouse_variant(info->pid);
+        if (variant && e->variant != variant) return 0;
+    }
     if (pid == 0xFFFFu && !info->is_bluetooth && octans_proto_skip_generic_iface(info)) return 0;
     if (up != 0u && up != info->usage_page) return 0;
     if (u != 0u && u != info->usage) return 0;
@@ -6712,7 +6725,7 @@ int octans_proto_matches_iface(const proto_entry_t *e, const octans_hid_info_t *
     }
     if (e->variant == VAR_ATK_COMPX_8K && (e->flags & PROTO_F_WIRED) &&
         _wcsicmp(info->product, L"ATK F1 V3 PIKACHU Edition")) return 0;
-    if (e->variant == VAR_SINO_OYREIN_PONG_ZERO &&
+    if (is_xvi_mouse(e->variant) &&
         (info->is_bluetooth || info->is_system_exclusive || info->usage != 0u ||
          info->input_len || info->output_len || info->feature_len != 65u)) return 0;
     /* A HUB 2.0.0 VT3 V2 and VT7 V2: FF00:000E/0001 are firmware-update only. */
@@ -9233,11 +9246,12 @@ static int run_feature_or_output_live(const proto_entry_t *e,
                 }
             }
         }
-    } else if (e->variant == VAR_SINO_OYREIN_PONG_ZERO) {
+    } else if (is_xvi_mouse(e->variant)) {
         if (dev.feature_len == 65u) {
             octans_proto_build_oyrein(e->flags & PROTO_F_WIRED, req);
             int asleep = 0;
-            ok = hid_query_feat_ctx(&dev, req, 65u, 0u, 3, 100u, 64, read_oyrein_reply, &asleep, out);
+            uint32_t delay = e->variant == VAR_SINO_LUNAFURY ? 200u : 100u;
+            ok = hid_query_feat_ctx(&dev, req, 65u, 0u, 3, delay, 64, read_oyrein_reply, &asleep, out);
             if (!ok && asleep) {
                 out->asleep = 1;
                 out->power_state = OCTANS_PWR_SLEEPING;
@@ -11672,7 +11686,7 @@ int octans_proto_query_iface_ex(const proto_entry_t *e,
     if (e->variant == VAR_RAZER_BARRACUDA_X_RACE) return 0;
     if (e->variant == VAR_KB_TOGAR_T9 && !octans_proto_matches_iface(e, info)) return 0;
     if (e->variant == VAR_KB_SEMICO_AA55 && !is_semico_aa55_iface(info)) return 0;
-    if ((e->variant == VAR_SINO_OYREIN_PONG_ZERO || e->variant == VAR_SCYROX_CARD ||
+    if ((is_xvi_mouse(e->variant) || e->variant == VAR_SCYROX_CARD ||
          e->variant == VAR_INDEP_VGN_KC2 || (e->variant == VAR_INDEP_VGN_LDMS && info->pid == 0x1A29u) ||
          e->variant == VAR_ATK_COMPX_8K || e->variant == VAR_ATK_PHANTOM_8K ||
          e->variant == VAR_INDEP_EWEADN_S9 || e->variant == VAR_RAZER_KITTY_V3 ||
@@ -11693,9 +11707,6 @@ int octans_proto_query_iface_ex(const proto_entry_t *e,
          e->variant == VAR_INDEP_ROSE_FIRST_ANGEL || e->variant == VAR_INDEP_VGN_ZHOU ||
          e->variant == VAR_INDEP_FLYDIGI_V1 ||
          (info->vid == 0x3151u && info->pid == 0x504Eu) ||
-         e->variant == VAR_SINO_OYREIN_PONG_ZERO || e->variant == VAR_SCYROX_CARD ||
-         e->variant == VAR_ATK_COMPX_8K || (e->variant == VAR_INDEP_VGN_LDMS && info->pid == 0x1A29u) ||
-         e->variant == VAR_ATK_PHANTOM_8K || e->variant == VAR_INDEP_VGN_KC2 ||
          octans_rapoo_v2_push(info->vid, info->pid) ||
          e->variant == VAR_INDEP_LBM1PRO) &&
         !octans_proto_matches_iface(e, info)) return 0;

@@ -295,7 +295,9 @@ static void LoadUiConfig() {
     g_state.custom_panel_y = _wtoi(pos_w);
 
     g_state.auto_check_updates = (GetPrivateProfileIntW(L"UI", L"AutoCheckUpdates", 1, ini) != 0);
-    g_state.follow_mask = GetPrivateProfileIntW(L"UI", L"FollowInput", 0, ini) & 3u;
+    const unsigned legacy_input = GetPrivateProfileIntW(L"UI", L"FollowInput", 0, ini) & OCTANS_INPUT_KINDS;
+    g_state.follow_mask = GetPrivateProfileIntW(L"UI", L"DisplayKinds", legacy_input | OCTANS_SHOW_PINS, ini)
+                          & (OCTANS_ALL_KINDS | OCTANS_SHOW_PINS);
     g_state.theme_mode = ResolveThemeModeConfig(static_cast<int>(GetPrivateProfileIntW(L"UI", L"ThemeMode", 0, ini)));
     g_state.is_dark = ResolveEffectiveDarkMode(g_state.theme_mode);
     GetPrivateProfileStringW(L"UI", L"TaskbarDisplay", L"", g_state.taskbar_display, CCHDEVICENAME, ini);
@@ -539,8 +541,10 @@ static void SaveUiConfig() {
     WritePrivateProfileStringW(L"UI", L"PanelPosY", buf, ini);
 
     WritePrivateProfileStringW(L"UI", L"AutoCheckUpdates", g_state.auto_check_updates ? L"1" : L"0", ini);
-    _snwprintf(buf, 31, L"%u", g_state.follow_mask);
+    _snwprintf(buf, 31, L"%u", g_state.follow_mask & OCTANS_INPUT_KINDS);
     WritePrivateProfileStringW(L"UI", L"FollowInput", buf, ini);
+    _snwprintf(buf, 31, L"%u", g_state.follow_mask);
+    WritePrivateProfileStringW(L"UI", L"DisplayKinds", buf, ini);
     _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.theme_mode));
     WritePrivateProfileStringW(L"UI", L"ThemeMode", buf, ini);
     _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.display_mode));
@@ -613,10 +617,13 @@ bool IsDevicePinned(const UiState &st, const char *device_id) {
         const auto &dev = st.devices[index];
         const auto kind = st.raw_kinds[index];
         if (strcmp(dev.id, device_id) || !(st.follow_mask & octans_follow_flag(kind))) continue;
+        if (kind != OCTANS_DEV_MOUSE && kind != OCTANS_DEV_KEYBOARD)
+            return octans_category_visible(st.follow_mask, kind, &dev);
         const char *active = kind == OCTANS_DEV_MOUSE ? st.active_mouse : st.active_keyboard;
         return octans_follow_index_with_kinds(st.devices, st.raw_kinds, st.device_count,
                                               kind, active) == static_cast<int>(index);
     }
+    if (!(st.follow_mask & OCTANS_SHOW_PINS)) return false;
     for (size_t i = 0; i < st.pinned_count && i < MAX_DEVICES; ++i) {
         if (strcmp(st.pinned_ids[i], device_id) == 0) {
             return true;
@@ -876,8 +883,8 @@ void SyncDisplayScope() {
     scope.hidden_count = g_state.hidden_count;
     memcpy(scope.hidden, g_state.hidden_ids, scope.hidden_count * sizeof(scope.hidden[0]));
     if (g_state.display_mode != DISPLAY_MODE_TASKBAR_ONLY || g_state.taskbar_display[0]) {
-        scope.follow_mask = g_state.follow_mask;
-        scope.pinned_count = g_state.pinned_count;
+        scope.follow_mask = g_state.follow_mask & OCTANS_ALL_KINDS;
+        scope.pinned_count = (g_state.follow_mask & OCTANS_SHOW_PINS) ? g_state.pinned_count : 0;
         memcpy(scope.pinned, g_state.pinned_ids, scope.pinned_count * sizeof(scope.pinned[0]));
         if (scope.follow_mask & OCTANS_FOLLOW_KEYBOARD) {
             int selected = octans_follow_index_with_kinds(g_state.devices, g_state.raw_kinds,
@@ -1440,7 +1447,7 @@ static bool RegisterInput(USHORT usage, bool enable) {
 }
 
 void ActionSetFollowMode(unsigned mask) {
-    if (mask == g_state.follow_mask || mask > 3u) return;
+    if (mask == g_state.follow_mask || (mask & ~(OCTANS_ALL_KINDS | OCTANS_SHOW_PINS))) return;
     if (g_resolve_input && ((mask ^ g_state.follow_mask) & OCTANS_FOLLOW_KEYBOARD)) {
         if (!RegisterInput(6, (mask & OCTANS_FOLLOW_KEYBOARD) != 0)) return;
         g_last_input[1] = nullptr;
@@ -1522,10 +1529,15 @@ void ActionTogglePinDevice(const char *device_id) {
         if (!(g_state.follow_mask & flag)) break;
         bool shown = IsDevicePinned(g_state, device_id);
         ActionSetFollowMode(g_state.follow_mask & ~flag);
+        if (g_state.follow_mask & flag) return;
         if (shown != IsDevicePinned(g_state, device_id)) return;
         break;
     }
 
+    if (!(g_state.follow_mask & OCTANS_SHOW_PINS)) {
+        ActionSetFollowMode(g_state.follow_mask | OCTANS_SHOW_PINS);
+        if (IsDevicePinned(g_state, device_id)) return;
+    }
     int found = -1;
     for (size_t i = 0; i < g_state.pinned_count && i < MAX_DEVICES; ++i) {
         if (strcmp(g_state.pinned_ids[i], device_id) == 0) {
@@ -2405,7 +2417,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } /* namespace octans_ui */
 
 /* ============================================================================
- * Public extern "C" ABI（include/octans_ui_api.h，必须与后端同版本构建）
+ * 对外 C 语言接口（include/octans_ui_api.h，必须与后端同版本构建）
  * ============================================================================ */
 
 extern "C" int octans_ui_init(const octans_backend_ops_t *ops, void *backend_ctx) {

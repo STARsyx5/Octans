@@ -2,6 +2,7 @@
 #define OCTANS_MISIOM_H
 
 #include "frame.h"
+#include "../core/hid_enum.h"
 
 #include "merge.h"
 
@@ -45,8 +46,11 @@ void octans_misiom_format_stable_id(uint16_t vid, uint16_t pid, const wchar_t *p
 void octans_misiom_init_reading(const octans_misiom_device_t *dev, const wchar_t *path,
                                 octans_proto_reading_t *out);
 
-/* Poll all attached Misiom wireless headsets via CM_Get_Device_Interface_ListW + DeviceIoControl. */
-size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, octans_proto_reading_t *out,
+int octans_misiom_aries_iface(const octans_hid_info_t *info);
+int octans_misiom_parse_aries(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
+
+size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, const octans_hid_info_t *ifaces,
+                              size_t iface_count, int *group_hit, octans_proto_reading_t *out,
                               size_t max_out, octans_select_fn selected, void *ctx);
 
 #ifdef __cplusplus

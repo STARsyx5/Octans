@@ -58,8 +58,9 @@ octans_device_kind_t octans_bt_infer_kind(const wchar_t *name,
  * ({104EA319-6EE2-4701-BD47-8DDBF425BBE5}, pid=2). Zero-write read-only.
  */
 size_t octans_bt_enumerate(octans_bt_battery_t *out, size_t max_count);
+typedef int (*octans_bt_select_fn)(void *ctx, const char *id, octans_device_kind_t kind);
 size_t octans_bt_enumerate_selected(octans_bt_battery_t *out, size_t max_count,
-                                    octans_select_fn selected, void *ctx);
+                                    octans_bt_select_fn selected, void *ctx);
 
 typedef struct octans_bt_evidence {
     int winrt, classic, pnp, raw;

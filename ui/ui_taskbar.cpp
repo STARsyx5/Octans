@@ -246,6 +246,7 @@ struct TaskbarWidget {
     HWND probe_bar = nullptr;
     RECT probe_bar_rect = {};
     bool probe_vertical = false;
+    bool probe_allow_classic = false;
 
     uint64_t probe_res_gen = 0;
     bool probe_res_valid = false;
@@ -506,14 +507,16 @@ static bool ReadTaskbarControls(ComPtr<IUIAutomation> &automation, HWND taskbar,
 
 static Span FindModernSpaceOnWorker(ComPtr<IUIAutomation> &automation, HWND bar_hwnd,
                                     HWND bridge, const RECT &bar, bool vertical,
-                                    bool &measured, bool &popup, TaskbarGaps &gaps) {
+                                    bool &measured, bool &popup, TaskbarGaps &gaps, bool &empty) {
     TaskbarInventory items;
     bool ok = ReadTaskbarControls(automation, bar_hwnd, bar, vertical, items);
     // #191: the shell root may expose only the tray. Retain those spans when
     // adding the bridge's buttons. UIA returns screen coordinates for both.
     if (bridge && !items.popup && (ok || !items.used) && items.apps.end <= items.apps.first) {
         const size_t prior = items.used;
-        ok = ReadTaskbarControls(automation, bridge, bar, vertical, items) && items.used > prior;
+        const bool bridge_ok = ReadTaskbarControls(automation, bridge, bar, vertical, items);
+        empty = ok && bridge_ok && !items.used && !items.popup;
+        ok = bridge_ok && items.used > prior;
     }
     popup = items.popup;
     if (!ok || !items.used) return {};
@@ -552,6 +555,7 @@ static DWORD WINAPI TaskbarProbeThreadProc(LPVOID ctx) {
             HWND bar = nullptr;
             RECT bar_rect = {};
             bool vertical = false;
+            bool allow_classic = false;
             uint64_t gen = 0;
             HWND host_hwnd = nullptr;
             bool stop = false;
@@ -565,6 +569,7 @@ static DWORD WINAPI TaskbarProbeThreadProc(LPVOID ctx) {
                 bar = widget.probe_bar;
                 bar_rect = widget.probe_bar_rect;
                 vertical = widget.probe_vertical;
+                allow_classic = widget.probe_allow_classic;
                 gen = widget.probe_req_gen;
                 host_hwnd = widget.probe_host_hwnd;
                 widget.probe_pending = false;
@@ -580,7 +585,11 @@ static DWORD WINAPI TaskbarProbeThreadProc(LPVOID ctx) {
             Span space = {};
             TaskbarChildScan scan{bar_rect, vertical};
             EnumChildWindows(bar, ScanTaskbarChildren, reinterpret_cast<LPARAM>(&scan));
-            if (scan.classic_list && !scan.xaml_bridge) {
+            bool empty = false;
+            if (scan.xaml_bridge || !scan.classic_list)
+                space = FindModernSpaceOnWorker(automation, bar, scan.xaml_bridge, bar_rect,
+                                                vertical, measured, popup, gaps, empty);
+            if (scan.classic_list && (!scan.xaml_bridge || (allow_classic && empty && !popup))) {
                 if (!oleacc_mod) {
                     oleacc_mod = LoadLibraryW(L"oleacc.dll");
                     if (oleacc_mod) {
@@ -592,10 +601,9 @@ static DWORD WINAPI TaskbarProbeThreadProc(LPVOID ctx) {
                     space = FindClassicSpaceOnWorker(acc_fn, scan.classic_list, bar_rect, vertical, measured);
                 }
             }
-            if (!measured) {
-                space = FindModernSpaceOnWorker(automation, bar, scan.xaml_bridge, bar_rect,
-                                                vertical, measured, popup, gaps);
-            }
+            if (!measured && scan.classic_list && !scan.xaml_bridge)
+                space = FindModernSpaceOnWorker(automation, bar, nullptr, bar_rect,
+                                                vertical, measured, popup, gaps, empty);
 
             bool post = false;
             AcquireSRWLockExclusive(&widget.probe_lock);
@@ -676,6 +684,8 @@ static bool RequestAsyncProbe(TaskbarWidget &widget, HWND bar,
             widget.probe_bar = bar;
             widget.probe_bar_rect = bar_rect;
             widget.probe_vertical = vertical;
+            widget.probe_allow_classic = (target_changed || !widget.cached_gaps.count) &&
+                                         bar != FindWindowW(L"Shell_TrayWnd", nullptr);
             widget.probe_res_popup = false;
             widget.probe_req_gen++;
             widget.probe_pending = true;

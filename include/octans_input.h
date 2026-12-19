@@ -7,13 +7,22 @@
 enum {
     OCTANS_FOLLOW_MOUSE = 1,
     OCTANS_FOLLOW_KEYBOARD = 2,
+    OCTANS_INPUT_KINDS = OCTANS_FOLLOW_MOUSE | OCTANS_FOLLOW_KEYBOARD,
+    OCTANS_ALL_KINDS = (1u << OCTANS_DEV_OTHER) - 1u,
+    OCTANS_NON_INPUT_KINDS = OCTANS_ALL_KINDS & ~OCTANS_INPUT_KINDS,
+    OCTANS_SHOW_PINS = 1u << OCTANS_DEV_OTHER,
     OCTANS_MOUSE_IDLE_MS = 60000
 };
 
 static inline unsigned octans_follow_flag(octans_device_kind_t kind) {
-    if (kind == OCTANS_DEV_MOUSE) return OCTANS_FOLLOW_MOUSE;
-    if (kind == OCTANS_DEV_KEYBOARD) return OCTANS_FOLLOW_KEYBOARD;
-    return 0;
+    return kind >= OCTANS_DEV_MOUSE && kind <= OCTANS_DEV_OTHER ? 1u << (kind - 1) : 0u;
+}
+
+static inline int octans_category_visible(unsigned mask, octans_device_kind_t kind,
+                                           const octans_device_view_t *device) {
+    return (mask & OCTANS_NON_INPUT_KINDS & octans_follow_flag(kind)) &&
+           device->power_state != OCTANS_PWR_OFFLINE && device->power_state != OCTANS_PWR_SLEEPING &&
+           (device->battery_percent >= 0 || device->battery_parts);
 }
 
 static inline uint64_t octans_input_key(const wchar_t *path) {
@@ -66,6 +75,7 @@ static inline int octans_display_allows(const octans_display_scope_t *scope, con
     if (octans_id_listed(scope->hidden, scope->hidden_count, id)) return 0;
     if (scope->panel_open) return 1;
     if (scope->follow_mask & octans_follow_flag(kind)) {
+        if (kind != OCTANS_DEV_MOUSE && kind != OCTANS_DEV_KEYBOARD) return 1;
         if (kind == OCTANS_DEV_KEYBOARD && scope->keyboard[0]) return !strcmp(id, scope->keyboard);
         return active;
     }
@@ -76,7 +86,7 @@ static inline int octans_display_allows(const octans_display_scope_t *scope, con
 
 static inline int octans_display_has_target(const octans_display_scope_t *scope,
                                             int keyboard_active, int mouse_active) {
-    if (scope->panel_open || scope->pinned_count) return 1;
+    if (scope->panel_open || scope->pinned_count || (scope->follow_mask & OCTANS_NON_INPUT_KINDS)) return 1;
     if ((scope->follow_mask & OCTANS_FOLLOW_KEYBOARD) &&
         (keyboard_active || scope->keyboard[0])) return 1;
     return (scope->follow_mask & OCTANS_FOLLOW_MOUSE) && mouse_active;

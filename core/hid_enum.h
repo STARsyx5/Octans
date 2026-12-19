@@ -51,6 +51,7 @@ size_t octans_hid_enumerate_checked(octans_hid_info_t *out, size_t max_count, in
 
 /** Resolve privacy-safe physical topology metadata. No device path is returned. */
 int octans_hid_query_topology(const wchar_t *path, octans_hid_topology_t *out);
+int octans_usb_interface_group(const wchar_t *path, char out[64]);
 
 /** Return 1 if (usage_page, usage) is an OS-exclusive top-level collection. */
 int octans_hid_is_exclusive_usage(uint16_t usage_page, uint16_t usage);
