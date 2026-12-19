@@ -74,6 +74,10 @@ octans_device_kind_t octans_merge_cached_kind(const octans_merge_state_t *m,
 int octans_merge_retain_mouse(const octans_merge_state_t *m, octans_proto_reading_t *reading,
                               uint64_t now_ms, uint64_t max_age_ms);
 
+/** Preview live readings on a disposable copy without aging unrelated devices. */
+void octans_merge_apply_preview(octans_merge_state_t *copy, const octans_proto_reading_t *live,
+                                size_t count, uint64_t now_ms);
+
 /** Apply a Barracuda reading between complete scans, without aging other slots. */
 void octans_merge_apply_barracuda(octans_merge_state_t *m, const octans_proto_reading_t *reading,
                                   uint64_t now_ms);
