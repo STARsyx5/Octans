@@ -2327,6 +2327,7 @@ bool ShowSettingsDialog(HWND owner, const char *device_id) {
         registered = true;
     }
 
+    RefreshBatteryQueryMode();
     const UiState &st = GetState();
     SettingsState s = {};
     if (device_id && *device_id) strncpy(s.id, device_id, sizeof(s.id) - 1);

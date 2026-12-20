@@ -404,6 +404,15 @@ int octans_battery_query_mode_allows(octans_battery_query_mode_t mode, int is_pa
     return 1;
 }
 
+/* Misiom 可能只有音频控制接口，也可能先通过 HID 回退出现。 */
+static int passive_connection_present(const octans_device_slot_t *slot, void *context) {
+    const octans_engine_t *eng = (const octans_engine_t *)context;
+    for (size_t bus = 0; bus < 2; ++bus)
+        if (!strncmp(slot->poll_group[bus], "misiom:", 7u))
+            return octans_misiom_group_present(slot->poll_group[bus], eng->ifaces, eng->iface_count);
+    return 0;
+}
+
 static uint32_t interval_for(const octans_engine_t *eng, const char *id);
 
 int octans_engine_set_poll_interval_ms(octans_engine_t *eng, uint32_t poll_interval_ms) {
@@ -432,6 +441,7 @@ int octans_engine_set_battery_query_mode(octans_engine_t *eng, octans_battery_qu
         for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
             eng->merge.slots[i].retain_when_idle = 0;
             eng->merge.slots[i].prune_when_missing = 0;
+            eng->merge.slots[i].passive_mode = 0;
         }
     uint64_t now = GetTickCount64();
     eng->discovery_due_ms = now + eng->cfg.poll_interval_ms;
@@ -1708,7 +1718,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     /* Family 15.5: Apple AirPods / Beats through BLE proximity advertisements.
      * Shares the "bt:<mac>" identity with the Windows Bluetooth path below, so one card wins
      * on priority instead of showing the coarse system value twice. */
-    if (rcount < 64) {
+    if (rcount < 64 && eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_ACTIVE_ONLY) {
         rcount += octans_airpods_poll(readings + rcount, 64u - rcount, GetTickCount64());
     }
 
@@ -1830,12 +1840,18 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
             if (k == eng->iface_count) s->drop_when_missing = 1;
         }
     }
-    if (eng->cfg.battery_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY && !eng->incomplete &&
-        (enumerate || eng->merge_retention_dirty)) {
-        octans_merge_set_retain_when_idle(&eng->merge, eng->ifaces, eng->iface_count);
-        eng->merge_retention_dirty = 0;
+    if (eng->cfg.battery_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY) {
+        octans_merge_apply_passive(&eng->merge, readings, rcount, now_ms);
+        if (!eng->incomplete && (enumerate || eng->merge_retention_dirty)) {
+            /* 先合并本轮新发现的被动设备，再按完整枚举确认保留或拔除。 */
+            octans_merge_set_retain_when_idle_ex(&eng->merge, eng->ifaces, eng->iface_count,
+                                                passive_connection_present, eng);
+            octans_merge_prune_missing(&eng->merge, now_ms);
+            eng->merge_retention_dirty = 0;
+        }
+    } else {
+        octans_merge_apply(&eng->merge, readings, rcount, now_ms);
     }
-    octans_merge_apply(&eng->merge, readings, rcount, now_ms);
     for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
         octans_device_slot_t *s = &eng->merge.slots[i];
 #ifdef OCTANS_DIAG_OBSERVER

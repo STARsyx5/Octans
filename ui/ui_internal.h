@@ -504,6 +504,7 @@ void ActionToggleAutostart();
 void ActionToggleAutoCheckUpdates();
 void ActionSetPollIntervalSeconds(int seconds, const char *id);
 void ActionSetBatteryQueryMode(octans_battery_query_mode_t mode);
+void RefreshBatteryQueryMode();
 void ActionSetThemeMode(ThemeMode mode);
 
 void ActionTaskbarLeftClick(int anchor_x, int anchor_y, const char *device_id);

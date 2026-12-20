@@ -727,8 +727,6 @@ static void apply_readings(octans_merge_state_t *m,
                 s->last_valid_ms = now_ms;
             s->missed_basilisk = 0;
             s->drop_when_missing = r->drop_when_missing;
-            s->retain_when_idle = 0;
-            s->prune_when_missing = 0;
             if (r->stable_id[0]) {
                 strncpy(s->last_stable_id, r->stable_id, sizeof(s->last_stable_id) - 1);
                 s->last_stable_id[sizeof(s->last_stable_id) - 1] = '\0';
@@ -877,16 +875,24 @@ static void apply_readings(octans_merge_state_t *m,
 
     if (!complete_scan) return;
 
+    /* complete_scan=2 表示仅被动：厂商 HID 的断开只由完整枚举决定，
+     * 蓝牙与 XInput 仍按本轮系统快照移除。 */
     /* Prune slots that disappeared from all buses and exceeded retention window. */
     for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
         if (!m->slots[i].in_use) continue;
         if (m->slots[i].poll_deferred) continue;
         if (!updated_this_tick[i]) {
-            if (m->slots[i].retain_when_idle) {
-                /* 设备仍连接但不再主动查询：保留最后有效电量，不伪造新时间戳。 */
-                m->slots[i].last_seen_ms = now_ms;
+            if (complete_scan == 2 && (is_bt_id(m->slots[i].view.id) ||
+                strncmp(m->slots[i].view.id, "xinput:", 7u) == 0)) {
+                m->slots[i].in_use = 0;
                 continue;
             }
+            if (m->slots[i].retain_when_idle) {
+                /* 设备仍连接但不再主动查询：保留最后有效电量，不伪造新时间戳。 */
+                if (complete_scan == 1) m->slots[i].last_seen_ms = now_ms;
+                continue;
+            }
+            if (complete_scan == 2) continue;
             /* Pure Windows Bluetooth slots (bt:*) and drop_when_missing slots are gated by live
              * connection state; drop them promptly on disconnect rather than lingering 5 min. */
             if (!m->slots[i].prune_when_missing && !m->slots[i].drop_when_missing &&
@@ -908,33 +914,60 @@ static void apply_readings(octans_merge_state_t *m,
     }
 }
 
-void octans_merge_set_retain_when_idle(octans_merge_state_t *m,
-                                       const octans_hid_info_t *ifaces,
-                                       size_t iface_count) {
+void octans_merge_set_retain_when_idle_ex(octans_merge_state_t *m,
+                                         const octans_hid_info_t *ifaces,
+                                         size_t iface_count,
+                                         octans_merge_presence_fn presence,
+                                         void *context) {
     if (!m) return;
     for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
         octans_device_slot_t *s = &m->slots[i];
         if (!s->in_use) {
             s->retain_when_idle = 0;
             s->prune_when_missing = 0;
+            s->passive_mode = 0;
             continue;
         }
         int present = 0;
         for (size_t bus = 0; bus < 2 && !present; ++bus) {
             if (!s->poll_group[bus][0]) continue;
-            for (size_t k = 0; k < iface_count; ++k)
-                if (!strcmp(s->poll_group[bus], ifaces[k].group_key)) { present = 1; break; }
+            for (size_t k = 0; k < iface_count; ++k) {
+                if (strcmp(s->poll_group[bus], ifaces[k].group_key)) continue;
+                /* OMNI 鼠标与键盘共用接收器群组，但电量通道相互独立。 */
+                if (s->view.vid == 0x0B05u && s->view.pid == 0x1ACEu &&
+                    s->poll_channel[bus] != ifaces[k].usage_page) continue;
+                present = 1;
+                break;
+            }
         }
+        s->passive_mode = 1;
         /* 蓝牙和 XInput 仍按各自实时连接状态更新；厂商 HID 无样本时保留缓存。 */
         if (is_bt_id(s->view.id) || strncmp(s->view.id, "xinput:", 7) == 0) {
             s->retain_when_idle = 0;
             s->prune_when_missing = 0;
+            s->passive_mode = 0;
             continue;
+        }
+        if (!present && presence) {
+            int connected = presence(s, context);
+            if (connected < 0) {
+                /* 没有 HID 快照可证明断开时保守保留，避免音频设备被误删。 */
+                s->retain_when_idle = 1;
+                s->prune_when_missing = 0;
+                continue;
+            }
+            present = connected != 0;
         }
         s->retain_when_idle = present;
         /* 仅被动模式以本次完整枚举为准，设备拔除后不再进入普通休眠保留期。 */
         s->prune_when_missing = !present;
     }
+}
+
+void octans_merge_set_retain_when_idle(octans_merge_state_t *m,
+                                       const octans_hid_info_t *ifaces,
+                                       size_t iface_count) {
+    octans_merge_set_retain_when_idle_ex(m, ifaces, iface_count, NULL, NULL);
 }
 
 int octans_merge_deferred(const octans_merge_state_t *m, const char *group, unsigned channel) {
@@ -951,6 +984,29 @@ int octans_merge_deferred(const octans_merge_state_t *m, const char *group, unsi
 void octans_merge_apply(octans_merge_state_t *m, const octans_proto_reading_t *readings,
                         size_t count, uint64_t now_ms) {
     apply_readings(m, readings, count, now_ms, 1);
+}
+
+void octans_merge_apply_passive(octans_merge_state_t *m,
+                               const octans_proto_reading_t *readings,
+                               size_t count,
+                               uint64_t now_ms) {
+    /* 样本缺失不等于断开；厂商 HID 只在完整枚举后单独判定连接状态。 */
+    for (size_t i = 0; m && i < OCTANS_MAX_DEVICES; ++i) m->slots[i].passive_mode = 1;
+    apply_readings(m, readings, count, now_ms, 2);
+}
+
+void octans_merge_prune_missing(octans_merge_state_t *m, uint64_t now_ms) {
+    if (!m) return;
+    for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
+        octans_device_slot_t *s = &m->slots[i];
+        if (!s->in_use) continue;
+        if (s->prune_when_missing) {
+            s->in_use = 0;
+        } else if (s->retain_when_idle || s->passive_mode) {
+            /* 设备仍连接但不再主动查询：保留最后有效电量，不伪造新时间戳。 */
+            s->last_seen_ms = now_ms;
+        }
+    }
 }
 
 void octans_merge_apply_preview(octans_merge_state_t *copy, const octans_proto_reading_t *live,

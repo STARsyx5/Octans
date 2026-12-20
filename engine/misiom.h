@@ -42,6 +42,11 @@ int octans_misiom_parse_battery(const uint8_t *buf, size_t len, octans_proto_rea
 /* Compute instance-aware stable_id ("misiom:vid:pid:hash") so two identical headsets stay separate. */
 void octans_misiom_format_stable_id(uint16_t vid, uint16_t pid, const wchar_t *path, char *out, size_t cap);
 
+/* 只读查询指定 Misiom 群组是否仍连接：1 存在，0 已拔除，-1 无法判断或非 Misiom 群组。
+ * 同时检查音频 / 控制接口和 HID 回退快照，不打开设备或发送厂商查询。 */
+int octans_misiom_group_present(const char *poll_group, const octans_hid_info_t *ifaces,
+                                size_t iface_count);
+
 /* Poll all attached Misiom wireless headsets via CM_Get_Device_Interface_ListW + DeviceIoControl. */
 size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, const octans_hid_info_t *ifaces,
                               size_t iface_count, int *hit, octans_proto_reading_t *out, size_t max_out);

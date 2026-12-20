@@ -12,6 +12,7 @@
 
 /* #237. No device I/O. Two identical receivers with independent reports. */
 static int checks, paused, opens, closes, features, queries, reverse, offline, single, hid_only, writes, reads, echo;
+static int discovery_fail, discovery_list_fail;
 #define CHECK(v) do { ++checks; assert(v); } while (0)
 static int mock_usb_group(const wchar_t *path, char out[64]) {
     if (wcsstr(path, L"aaaa")) strcpy(out, "aries@11111111");
@@ -45,6 +46,7 @@ static int mock_standard(octans_hid_dev_t *dev, int *percent, int *signal, uint1
 static int mock_list_size(unsigned long *count, LPGUID guid, DEVINSTID_W id, unsigned long flags) {
     (void)id;
     (void)flags;
+    if (discovery_fail) return 1;
     *count = !hid_only && guid && guid->Data1 == 0x6994AD04u ? 2048u : 1u;
     return 0;
 }
@@ -53,7 +55,8 @@ static int mock_list(LPGUID guid, DEVINSTID_W id, wchar_t *buf, unsigned long le
                      unsigned long flags) {
     (void)id;
     (void)flags;
-    if (!guid || guid->Data1 != 0x6994AD04u) {
+    if (discovery_list_fail) return 1;
+    if (!guid || guid->Data1 != 0x6994AD04u || hid_only) {
         assert(length >= 1u);
         buf[0] = L'\0';
         return 0;
@@ -225,6 +228,47 @@ int main(void) {
     CHECK(octans_misiom_poll_all(NULL,h,1,hit,r,3)==1 && writes==2 && r[0].battery_percent==52);
     CHECK(!wcscmp(r[0].name,L"Misiom Scorpio Base") && hit[0]);
     CHECK(opens==closes);
+
+    /* 仅被动模式可用纯只读群组枚举确认 Misiom 在线或拔除。 */
+    hid_only = 0;
+    single = 0;
+    reverse = 0;
+    h[0] = (octans_hid_info_t){.vid=0x39A5,.pid=0x3D21,.group_key="aries@11111111",.path=L"aaaa-hid",.feature_len=32,.num_feature_value_caps=1};
+    h[1] = (octans_hid_info_t){.vid=0x39A5,.pid=0x3D21,.group_key="aries@22222222",.path=L"bbbb-hid",.feature_len=32};
+    h[2] = (octans_hid_info_t){.vid=0x39A5,.pid=0x3D21,.group_key="aries@99999999",.path=L"other",.feature_len=32};
+    int hit0[3] = {0};
+    CHECK(octans_misiom_poll_all(NULL, h, 3, hit0, r, 3) == 2);
+    CHECK(octans_misiom_group_present(r[0].poll_group, h, 3) == 1);
+    CHECK(octans_misiom_group_present(r[1].poll_group, h, 3) == 1);
+    CHECK(octans_misiom_group_present("misiom:39a5:3d21:deadbeef", h, 3) == 0);
+    CHECK(octans_misiom_group_present("dev:39a5:dead", h, 3) == -1);
+    int before = queries + writes + features;
+    discovery_fail = 1;
+    CHECK(octans_misiom_group_present(r[0].poll_group, h, 3) == -1);
+    discovery_fail = 0;
+    /* 列表长度成功但内容读取失败时不能把仍连接的设备误判为已拔除。 */
+    discovery_list_fail = 1;
+    CHECK(octans_misiom_group_present(r[0].poll_group, h, 3) == -1);
+    discovery_list_fail = 0;
+    CHECK(queries + writes + features == before);
+    single = 1;
+    CHECK(octans_misiom_group_present(r[1].poll_group, h, 3) == 0);
+    /* 音频接口尚未加载时，已存在的 HID 回退群组仍应确认在线。 */
+    hid_only = 1;
+    CHECK(octans_misiom_group_present(r[0].poll_group, h, 1) == 1);
+    CHECK(octans_misiom_group_present(r[1].poll_group, h, 1) == 0);
+    CHECK(octans_misiom_group_present(r[0].poll_group, NULL, 0) == 0);
+    CHECK(octans_misiom_group_present(r[0].poll_group, NULL, 1) == -1);
+    CHECK(octans_misiom_group_present(r[0].poll_group, h, OCTANS_MAX_HID_IFACES + 1u) == -1);
+    /* 同一 HID 群组临时打开失败不等于设备拔除，必须保守保留缓存卡片。 */
+    h[0].open_error = 1;
+    CHECK(octans_misiom_group_present(r[0].poll_group, h, 1) == 1);
+    h[0].feature_len = 0;
+    h[0].num_feature_value_caps = 0;
+    h[0].usage_page = 0;
+    CHECK(octans_misiom_group_present(r[0].poll_group, h, 1) == -1);
+    h[0].open_error = 0;
+    CHECK(queries + writes + features == before);
     printf("Misiom I/O: %d checks passed\n", checks);
     return 0;
 }

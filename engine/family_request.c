@@ -7485,6 +7485,7 @@ void octans_proto_razer_race_reading(const proto_entry_t *entry, const octans_hi
     init_reading_from_entry(entry, info, out);
     out->merge_by_stable_id = 1;
     out->drop_when_missing = 1;
+    strcpy(out->poll_group, info->group_key);
     /* The full HID path distinguishes separate receivers with the same product name. */
     uint64_t hash = UINT64_C(14695981039346656037);
     for (const wchar_t *c = info->path; *c; ++c) {
@@ -7744,8 +7745,11 @@ int octans_proto_poll_aula_sc900_passive(const proto_entry_t *e,
             return 0;
         }
         if (!n) break;
-        if (octans_proto_parse_aula_sc900(buf, (size_t)n, latest) ||
-            octans_proto_parse_incott_push(buf, (size_t)n, latest)) {
+        /* 与主动路径共用解析器，保持新旧布局的既有优先级和 0x89 回显校验。 */
+        int parsed = octans_proto_is_incott_mouse(info)
+            ? octans_proto_parse_incott(buf, (size_t)n, latest)
+            : octans_proto_parse_aula_sc900(buf, (size_t)n, latest);
+        if (parsed) {
             octans_incott_g24_estimate(info, latest);
             updated = 1;
         }

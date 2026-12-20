@@ -256,6 +256,15 @@ static void LoadDeviceDisplays(const wchar_t *ini) {
     }
 }
 
+void RefreshBatteryQueryMode() {
+    wchar_t dir[MAX_PATH] = {}, ini[MAX_PATH] = {};
+    GetUiIniPath(dir, ini);
+    int mode = static_cast<int>(GetPrivateProfileIntW(L"General", L"BatteryQueryMode", 0, ini));
+    if (mode < OCTANS_BATTERY_QUERY_AUTO || mode > OCTANS_BATTERY_QUERY_ACTIVE_ONLY)
+        mode = OCTANS_BATTERY_QUERY_AUTO;
+    g_state.battery_query_mode = static_cast<octans_battery_query_mode_t>(mode);
+}
+
 static void LoadUiConfig() {
     wchar_t dir[MAX_PATH] = {};
     wchar_t ini[MAX_PATH] = {};
@@ -266,10 +275,7 @@ static void LoadUiConfig() {
     if (poll_interval_seconds < 15) poll_interval_seconds = 15;
     if (poll_interval_seconds > 300) poll_interval_seconds = 300;
     g_state.poll_interval_seconds = poll_interval_seconds;
-    int query_mode = static_cast<int>(GetPrivateProfileIntW(L"General", L"BatteryQueryMode", 0, ini));
-    if (query_mode < OCTANS_BATTERY_QUERY_AUTO || query_mode > OCTANS_BATTERY_QUERY_ACTIVE_ONLY)
-        query_mode = OCTANS_BATTERY_QUERY_AUTO;
-    g_state.battery_query_mode = static_cast<octans_battery_query_mode_t>(query_mode);
+    RefreshBatteryQueryMode();
 
     int style_v = static_cast<int>(GetPrivateProfileIntW(L"UI", L"TrayStyle", 0, ini));
     if (style_v == 1) g_state.tray_style = TRAY_STYLE_NEBULA;
@@ -531,8 +537,7 @@ static void SaveUiConfig() {
     WritePrivateProfileStringW(L"UI", L"PanelPosY", buf, ini);
 
     WritePrivateProfileStringW(L"UI", L"AutoCheckUpdates", g_state.auto_check_updates ? L"1" : L"0", ini);
-    _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.battery_query_mode));
-    WritePrivateProfileStringW(L"General", L"BatteryQueryMode", buf, ini);
+    /* 电量模式只由 ActionSetBatteryQueryMode 写入，避免其他设置覆盖外部修改。 */
     _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.theme_mode));
     WritePrivateProfileStringW(L"UI", L"ThemeMode", buf, ini);
     _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.display_mode));
@@ -1608,6 +1613,7 @@ void ActionSetPollIntervalSeconds(int seconds, const char *id) {
 
 void ActionSetBatteryQueryMode(octans_battery_query_mode_t mode) {
     if (mode < OCTANS_BATTERY_QUERY_AUTO || mode > OCTANS_BATTERY_QUERY_ACTIVE_ONLY) return;
+    RefreshBatteryQueryMode();
     if (g_state.battery_query_mode == mode) return;
     wchar_t dir[MAX_PATH] = {}, ini[MAX_PATH] = {}, value[8] = {};
     GetUiIniPath(dir, ini);

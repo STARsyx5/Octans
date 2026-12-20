@@ -236,56 +236,64 @@ static void add_group_path(misiom_group_t *g, int score, const wchar_t *path) {
     g->paths[insert_at].path[ARRAYSIZE(g->paths[insert_at].path) - 1u] = L'\0';
 }
 
-static void collect_candidates(const GUID *guid,
-                               int require_xmosctl,
-                               misiom_group_t *groups,
-                               size_t *group_count,
-                               size_t max_groups) {
+static int collect_candidates(const GUID *guid,
+                              int require_xmosctl,
+                              misiom_group_t *groups,
+                              size_t *group_count,
+                              size_t max_groups) {
     ULONG len_chars = 0;
-    if (CM_Get_Device_Interface_List_SizeW(&len_chars, (LPGUID)guid, NULL, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS ||
-        len_chars <= 1u || len_chars > 32768u) {
-        return;
-    }
+    if (CM_Get_Device_Interface_List_SizeW(&len_chars, (LPGUID)guid, NULL, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
+        return -1;
+    if (len_chars <= 1u) return 0;
+    if (len_chars > 32768u) return -1;
     wchar_t *buf = (wchar_t *)calloc(len_chars, sizeof(wchar_t));
-    if (!buf) return;
+    if (!buf) return -1;
 
-    if (CM_Get_Device_Interface_ListW((LPGUID)guid, NULL, buf, len_chars, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS) {
-        for (const wchar_t *p = buf; *p; p += wcslen(p) + 1u) {
-            int mi = -1;
-            const octans_misiom_device_t *dev = octans_misiom_match_device_path(p, require_xmosctl, &mi);
-            if (!dev) continue;
+    if (CM_Get_Device_Interface_ListW((LPGUID)guid, NULL, buf, len_chars,
+                                     CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) {
+        /* 列表长度成功并不代表内容读取成功；失败必须保留“无法判断”语义。 */
+        free(buf);
+        return -1;
+    }
+    for (const wchar_t *p = buf; *p; p += wcslen(p) + 1u) {
+        int mi = -1;
+        const octans_misiom_device_t *dev = octans_misiom_match_device_path(p, require_xmosctl, &mi);
+        if (!dev) continue;
 
-            wchar_t inst_key[128];
-            extract_misiom_instance_key(p, inst_key, ARRAYSIZE(inst_key));
-            if (!inst_key[0]) continue;
+        wchar_t inst_key[128];
+        extract_misiom_instance_key(p, inst_key, ARRAYSIZE(inst_key));
+        if (!inst_key[0]) continue;
 
-            char usb_group[64] = {0};
-            octans_usb_interface_group(p, usb_group);
-            size_t slot = *group_count;
-            int found = 0;
-            for (size_t i = 0; i < *group_count; ++i) {
-                if (groups[i].dev == dev && (groups[i].usb_group[0] && usb_group[0]
-                        ? !strcmp(groups[i].usb_group, usb_group)
-                        : !wcscmp(groups[i].inst_key, inst_key))) {
-                    slot = i;
-                    found = 1;
-                    break;
-                }
+        char usb_group[64] = {0};
+        octans_usb_interface_group(p, usb_group);
+        size_t slot = *group_count;
+        int found = 0;
+        for (size_t i = 0; i < *group_count; ++i) {
+            if (groups[i].dev == dev && (groups[i].usb_group[0] && usb_group[0]
+                    ? !strcmp(groups[i].usb_group, usb_group)
+                    : !wcscmp(groups[i].inst_key, inst_key))) {
+                slot = i;
+                found = 1;
+                break;
             }
-            if (!found) {
-                if (*group_count >= max_groups) continue;
-                slot = (*group_count)++;
-                memset(&groups[slot], 0, sizeof(groups[slot]));
-                groups[slot].dev = dev;
-                wcsncpy(groups[slot].inst_key, inst_key, ARRAYSIZE(groups[slot].inst_key) - 1u);
-                groups[slot].inst_key[ARRAYSIZE(groups[slot].inst_key) - 1u] = L'\0';
-            }
-            if (usb_group[0]) strcpy(groups[slot].usb_group, usb_group);
-            int score = (require_xmosctl ? 2 : 0) + ((mi == 0) ? 1 : 0);
-            add_group_path(&groups[slot], score, p);
         }
+        if (!found) {
+            if (*group_count >= max_groups) {
+                free(buf);
+                return -1;
+            }
+            slot = (*group_count)++;
+            memset(&groups[slot], 0, sizeof(groups[slot]));
+            groups[slot].dev = dev;
+            wcsncpy(groups[slot].inst_key, inst_key, ARRAYSIZE(groups[slot].inst_key) - 1u);
+            groups[slot].inst_key[ARRAYSIZE(groups[slot].inst_key) - 1u] = L'\0';
+        }
+        if (usb_group[0]) strcpy(groups[slot].usb_group, usb_group);
+        int score = (require_xmosctl ? 2 : 0) + ((mi == 0) ? 1 : 0);
+        add_group_path(&groups[slot], score, p);
     }
     free(buf);
+    return 0;
 }
 
 static int query_misiom_path(const wchar_t *path, octans_proto_reading_t *out) {
@@ -359,10 +367,14 @@ static int standard_battery(const octans_hid_info_t *info, octans_proto_reading_
 
 /* #237. Only Aries Pro has the 55 70 interrupt query. Keep XMOS and
  * standard battery ahead of it so working devices incur no extra writes. */
-static int aries_control(const octans_hid_info_t *h) {
+static int aries_control_shape(const octans_hid_info_t *h) {
     return h->vid == 0x39A5 && h->pid == 0x3D21 && h->usage_page == 0xFF90 &&
            h->usage == 1 && h->input_len == 64 && h->output_len == 64 &&
-           h->path[0] && !h->is_system_exclusive && !h->is_bluetooth && !h->open_error;
+           h->path[0] && !h->is_system_exclusive && !h->is_bluetooth;
+}
+
+static int aries_control(const octans_hid_info_t *h) {
+    return aries_control_shape(h) && !h->open_error;
 }
 
 static int query_aries(const octans_hid_info_t *h, octans_proto_reading_t *r) {
@@ -395,28 +407,75 @@ static int query_aries(const octans_hid_info_t *h, octans_proto_reading_t *r) {
     return ok;
 }
 
-/* A HID collection may appear before the audio driver. Never synthesize a
- * second owner if the matching control path lacks a resolved USB parent. */
-static void collect_hid_group(const octans_hid_info_t *h, misiom_group_t *groups,
-                              size_t *count, size_t capacity) {
+/* HID 集合可能先于音频驱动出现。主动轮询仍拒绝打开失败的接口；
+ * 仅被动的连接确认可放宽此项，但不能合成重复群组。 */
+static int collect_hid_group(const octans_hid_info_t *h, misiom_group_t *groups,
+                             size_t *count, size_t capacity, int allow_open_error) {
     if ((h->vid != 0x39A5 && h->vid != 0x3206 && h->vid != 0x3A95) ||
-        h->is_bluetooth || h->open_error || h->is_system_exclusive || !h->path[0] ||
-        (!aries_control(h) && !(h->feature_len && h->num_feature_value_caps)) ||
-        !strchr(h->group_key, '@') || *count >= capacity) return;
+        h->is_bluetooth || h->is_system_exclusive || !h->path[0] ||
+        (!allow_open_error && h->open_error) ||
+        (!aries_control_shape(h) && !(h->feature_len && h->num_feature_value_caps)) ||
+        !strchr(h->group_key, '@') || *count >= capacity) return 0;
 
     for (size_t i = 0; i < ARRAYSIZE(kMisiomWirelessDevices); ++i) {
         const octans_misiom_device_t *model = &kMisiomWirelessDevices[i];
         if (model->vid != h->vid || model->pid != h->pid) continue;
         for (size_t k = 0; k < *count; ++k) {
             if (groups[k].dev == model &&
-                (!groups[k].usb_group[0] || !strcmp(groups[k].usb_group, h->group_key))) return;
+                (!groups[k].usb_group[0] || !strcmp(groups[k].usb_group, h->group_key))) return 1;
         }
         misiom_group_t *g = &groups[(*count)++];
         memset(g, 0, sizeof(*g));
         g->dev = model;
         strcpy(g->usb_group, h->group_key);
-        return;
+        return 1;
     }
+    return 0;
+}
+
+static int misiom_hid_matches_group(const octans_hid_info_t *h, const char *poll_group) {
+    if (!h->vid || !h->pid || h->is_bluetooth || h->is_system_exclusive || !h->path[0]) return 0;
+    const char *tag = strchr(h->group_key, '@');
+    if (!tag) return 0;
+    char expected[64];
+    snprintf(expected, sizeof(expected), "misiom:%04x:%04x:%.8s", h->vid, h->pid, tag + 1);
+    if (strcmp(expected, poll_group)) return 0;
+    for (size_t i = 0; i < ARRAYSIZE(kMisiomWirelessDevices); ++i)
+        if (kMisiomWirelessDevices[i].vid == h->vid && kMisiomWirelessDevices[i].pid == h->pid)
+            return 1;
+    return 0;
+}
+
+static int misiom_group_id(const misiom_group_t *g, char *id, size_t cap) {
+    const char *tag = strchr(g->usb_group, '@');
+    if (tag) snprintf(id, cap, "misiom:%04x:%04x:%.8s", g->dev->vid, g->dev->pid, tag + 1);
+    else if (g->path_count) octans_misiom_format_stable_id(g->dev->vid, g->dev->pid,
+                                                         g->paths[0].path, id, cap);
+    else return 0;
+    return id[0] != '\0';
+}
+
+int octans_misiom_group_present(const char *poll_group, const octans_hid_info_t *ifaces,
+                                size_t iface_count) {
+    if (!poll_group || strncmp(poll_group, "misiom:", 7u) ||
+        iface_count > OCTANS_MAX_HID_IFACES || (iface_count && !ifaces)) return -1;
+    misiom_group_t groups[16];
+    size_t group_count = 0;
+    if (collect_candidates(&kMisiomAudioInterfaceGuid, 1, groups, &group_count, ARRAYSIZE(groups)) != 0)
+        return -1;
+    if (collect_candidates(&kMisiomDeviceControlGuid, 0, groups, &group_count, ARRAYSIZE(groups)) != 0)
+        return -1;
+    int hid_uncertain = 0;
+    for (size_t k = 0; k < iface_count; ++k) {
+        int collected = collect_hid_group(&ifaces[k], groups, &group_count, ARRAYSIZE(groups), 1);
+        if (!collected && ifaces[k].open_error && misiom_hid_matches_group(&ifaces[k], poll_group))
+            hid_uncertain = 1;
+    }
+    for (size_t i = 0; i < group_count; ++i) {
+        char id[64];
+        if (misiom_group_id(&groups[i], id, sizeof(id)) && !strcmp(id, poll_group)) return 1;
+    }
+    return hid_uncertain ? -1 : 0;
 }
 
 size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, const octans_hid_info_t *ifaces,
@@ -429,17 +488,14 @@ size_t octans_misiom_poll_all(const octans_merge_state_t *schedule, const octans
     collect_candidates(&kMisiomDeviceControlGuid, 0, groups, &group_count, ARRAYSIZE(groups));
 
     for (size_t k = 0; k < iface_count; ++k)
-        if (!hit[k]) collect_hid_group(&ifaces[k], groups, &group_count, ARRAYSIZE(groups));
+        if (!hit[k]) collect_hid_group(&ifaces[k], groups, &group_count, ARRAYSIZE(groups), 0);
 
     size_t count = 0;
     for (size_t i = 0; i < group_count && count < max_out && !octans_hid_paused(); ++i) {
         const misiom_group_t *g = &groups[i];
         const octans_misiom_device_t *dev = g->dev;
         char id[64];
-        const char *tag = strchr(g->usb_group, '@');
-        if (tag) snprintf(id, sizeof(id), "misiom:%04x:%04x:%.8s", dev->vid, dev->pid, tag + 1);
-        else if (g->path_count) octans_misiom_format_stable_id(dev->vid, dev->pid, g->paths[0].path, id, sizeof(id));
-        else continue;
+        if (!misiom_group_id(g, id, sizeof(id))) continue;
         int same_model = 0;
         for (size_t k = 0; k < group_count; ++k)
             if (k != i && groups[k].dev == dev) { same_model = 1; break; }
