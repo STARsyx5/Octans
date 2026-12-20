@@ -30,6 +30,8 @@ static octans_hid_info_t devices[] = {
 static int mouse, first, second, cached, paused, partial, topology_changed, enumerations;
 static size_t present = ARRAYSIZE(devices);
 static int g435_level;
+static octans_battery_query_mode_t last_query_mode = OCTANS_BATTERY_QUERY_AUTO;
+static size_t query_mode_dispatches;
 static octans_engine_t *invalidate;
 static char keyboard_id[64];
 static char events[64];
@@ -58,13 +60,23 @@ size_t __wrap_octans_hid_enumerate_checked(octans_hid_info_t *out, size_t cap, i
 
 /* Exercise the actual request loops for #208 and #180. Only their
  * transports are mocked. A scan must not touch the host's real HID bus. */
-static int replay, opens, closes, identities, heartbeats, queues, packets, command;
+static int replay, opens, closes, identities, heartbeats, queues, packets, command, feature_writes, output_writes;
+static int passive_push, passive_level, passive_dpi;
 enum { K98_PRO, OTHER_MODEL, BAD_SUM, BAD_LENGTH, NO_REPLY };
 static int scenario;
 
 int __wrap_octans_hid_open(const wchar_t *path, int wr, int rd, octans_hid_dev_t *dev) {
     memset(dev, 0, sizeof(*dev));
     if (!replay || (!wr && !rd)) return -1; /* No standard battery feature in this fixture. */
+    if (!wr) {
+        CHECK(!rd || command == 0x09);
+        size_t i = 0;
+        while (i < present && wcscmp(path, devices[i].path)) ++i;
+        if (i == present) { CHECK(0); return -1; }
+        ++opens;
+        *dev = (octans_hid_dev_t){.can_read=1, .input_len=devices[i].input_len};
+        return 0;
+    }
     size_t i = 0;
     while (i < present && wcscmp(path, devices[i].path)) ++i;
     if (i == present) { CHECK(0); return -1; }
@@ -82,17 +94,35 @@ void __wrap_octans_hid_close(octans_hid_dev_t *dev) {
     if (dev->can_read) ++closes;
     memset(dev, 0, sizeof(*dev));
 }
+int __wrap_octans_hid_set_feature(octans_hid_dev_t *dev, const uint8_t *b, size_t len) {
+    ++feature_writes;
+    CHECK(dev->can_write && b && len == dev->feature_len);
+    return 0;
+}
 void __wrap_octans_hid_drain(octans_hid_dev_t *dev, int count) { (void)dev; (void)count; }
 
 int __wrap_octans_hid_write_output_intr(octans_hid_dev_t *dev, const uint8_t *b, size_t len) {
     CHECK(dev->output_len == 20 && len == 20 && b[0] == 0x13 && b[1] == 0x4A);
     command = b[1];
+    ++output_writes;
+    return 0;
+}
+int __wrap_octans_hid_write_output(octans_hid_dev_t *dev, const uint8_t *b, size_t len) {
+    CHECK(dev->can_write && b && len);
+    ++output_writes;
     return 0;
 }
 int __wrap_octans_hid_write_output_intr_timed(octans_hid_dev_t *dev, const uint8_t *b, size_t len, uint32_t ms) {
+    if (dev->output_len == 64u && len == 64u) {
+        CHECK(b && b[0] == 1u && ms && ms <= 100);
+        ++output_writes;
+        packets = 0;
+        return 0;
+    }
     const uint8_t expected[20] = {0x13, 5, 1, 0, 6, [19]=0x1F};
     CHECK(dev->output_len == 20 && len == 20 && !memcmp(expected, b, len) && ms && ms <= 100);
     ++identities;
+    ++output_writes;
     packets = 0;
     command = b[1];
     return 0;
@@ -102,13 +132,20 @@ int __wrap_octans_hid_write_output_intr_only(octans_hid_dev_t *dev, const uint8_
     CHECK(dev->output_len == 32 && len == 32 && !memcmp(expected, b, len));
     CHECK(queues == heartbeats + 1);
     ++heartbeats;
+    ++output_writes;
     packets = 0;
     command = b[1];
     return 0;
 }
 
 int __wrap_octans_hid_read_input(octans_hid_dev_t *dev, uint8_t *b, size_t cap, uint32_t ms) {
-    if (cap < dev->input_len || !ms || ms > 500) return -1;
+    if (cap < dev->input_len || !ms || ms > (command == 0x09 ? 2200u : 500u)) return -1;
+    if (command == 0x09) {
+        if (!passive_push || ++packets > 1) return 0;
+        uint8_t push[33] = {0x09u, (uint8_t)passive_level, (uint8_t)passive_dpi};
+        memcpy(b, push, sizeof(push));
+        return 33;
+    }
     if (command == 0x4A) {
         const uint8_t power[20] = {0x13,0x4A,1,0,2,98,[19]=0xC2}; /* #208 capture */
         memcpy(b, power, sizeof(power));
@@ -183,9 +220,12 @@ size_t __wrap_octans_bt_enumerate(octans_bt_battery_t *out, size_t n) {
     return 0;
 }
 size_t __wrap_octans_broad_scan_unknowns(const octans_hid_info_t *h, size_t n, int *hit,
-                                        octans_broad_cache_t *cache, octans_broad_pending_t *path, int debug,
+                                        octans_broad_cache_t *cache, octans_broad_pending_t *path,
+                                        octans_battery_query_mode_t query_mode, int debug,
                                         octans_proto_reading_t *out, size_t cap) {
     (void)h; (void)n; (void)hit; (void)cache; (void)path; (void)debug; (void)out; (void)cap;
+    last_query_mode = query_mode;
+    ++query_mode_dispatches;
     record('D');
     return 0;
 }
@@ -611,6 +651,151 @@ static void test_a7_dock(void) {
     octans_engine_destroy(eng);
 }
 
+static void test_battery_query_modes(void) {
+    octans_config_t cfg = {.ui_notify=receive};
+    cfg.battery_query_mode = OCTANS_BATTERY_QUERY_PASSIVE_ONLY;
+    octans_engine_t *eng = octans_engine_create(&cfg);
+    mouse = first = -1;
+    second = 73;
+    present = 3;
+    used = 0;
+    CHECK(!octans_engine_poll_background(eng, 1));
+    /* 现有 FA09 与鼠标均为主动协议，仅被动模式不得调用它们。 */
+    CHECK(!strchr(events, 'A') && !strchr(events, 'B') && !strchr(events, 'M'));
+    CHECK(last_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY && final_count == 0);
+    octans_engine_destroy(eng);
+
+    cfg.battery_query_mode = OCTANS_BATTERY_QUERY_ACTIVE_ONLY;
+    eng = octans_engine_create(&cfg);
+    used = 0;
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(strchr(events, 'B') && last_query_mode == OCTANS_BATTERY_QUERY_ACTIVE_ONLY);
+    CHECK(final_count == 1);
+    octans_engine_destroy(eng);
+
+    cfg.battery_query_mode = OCTANS_BATTERY_QUERY_AUTO;
+    eng = octans_engine_create(&cfg);
+    used = 0;
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(strchr(events, 'B') && last_query_mode == OCTANS_BATTERY_QUERY_AUTO);
+    CHECK(final_count == 1);
+    size_t dispatches = query_mode_dispatches;
+    CHECK(!octans_engine_set_battery_query_mode(eng, OCTANS_BATTERY_QUERY_PASSIVE_ONLY));
+    octans_device_view_t cached[2] = {0};
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1 && cached[0].battery_percent == 73);
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(query_mode_dispatches == dispatches + 1 && last_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY);
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1 && cached[0].battery_percent == 73);
+    uint64_t updated = cached[0].updated_ms;
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1 && cached[0].battery_percent == 73);
+    CHECK(cached[0].updated_ms == updated);
+    /* 不完整枚举不得把暂时未列出的设备当成已拔除。 */
+    partial = 1;
+    present = 1;
+    topology_changed = 1;
+    CHECK(!octans_engine_discover(eng, 0));
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1);
+    partial = 0;
+    present = 0;
+    topology_changed = 1;
+    CHECK(!octans_engine_discover(eng, 0));
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 0);
+    present = 3;
+    CHECK(!octans_engine_set_battery_query_mode(eng, OCTANS_BATTERY_QUERY_ACTIVE_ONLY));
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1 && cached[0].battery_percent == 73);
+    octans_engine_destroy(eng);
+}
+
+static void test_passive_zero_write(void) {
+    octans_hid_info_t saved = devices[0];
+    size_t saved_present = present;
+    int saved_command = command;
+    int saved_opens = opens, saved_closes = closes;
+    replay = 1;
+    present = 1;
+    command = 0x09;
+    feature_writes = output_writes = 0;
+    devices[0] = (octans_hid_info_t){.vid=0x093Au, .pid=0x522Cu, .usage_page=0xFF05u,
+        .usage=1, .interface_num=3, .input_len=33, .output_len=33, .feature_len=9,
+        .path=L"sc900", .group_key="sc900", .product=L"SC900PRO"};
+    const proto_entry_t *entry = NULL;
+    for (size_t i = 0; i < g_protocols_count; ++i) {
+        if (octans_proto_matches_iface(&g_protocols[i], &devices[0])) {
+            entry = &g_protocols[i];
+            break;
+        }
+    }
+    CHECK(entry && entry->variant == VAR_INDEP_AULA_SC900);
+    octans_hid_dev_t dev = {0};
+    octans_proto_reading_t latest;
+    octans_reading_init(&latest);
+    passive_push = 1;
+    passive_level = 73;
+    passive_dpi = 0x10;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &dev, &latest));
+    CHECK(latest.valid && latest.battery_percent == 73 && !latest.cached_reading);
+    CHECK(dev.can_read && !dev.can_write && !feature_writes && !output_writes);
+
+    /* 静默窗口保留数值，但必须明确标记为缓存。 */
+    passive_push = 0;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &dev, &latest));
+    CHECK(latest.valid && latest.battery_percent == 73 && latest.cached_reading);
+    CHECK(!feature_writes && !output_writes);
+    passive_push = 1;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &dev, &latest));
+    CHECK(latest.valid && latest.battery_percent == 73 && !latest.cached_reading);
+    CHECK(!feature_writes && !output_writes);
+    octans_hid_close(&dev);
+
+    /* 有线 INCOTT 同样不得执行 0x89 唤醒，G24 曲线仍应生效。 */
+    octans_hid_dev_t empty = {0};
+    octans_proto_reading_t first;
+    octans_reading_init(&first);
+    passive_push = 0;
+    packets = 0;
+    devices[0].pid = 0x622Cu;
+    devices[0].interface_num = -1;
+    wcscpy(devices[0].product, L"INCOTT G24");
+    CHECK(!octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &first));
+    CHECK(!feature_writes && !output_writes);
+    passive_push = 1;
+    passive_level = 45;
+    passive_dpi = 0x24;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &first));
+    CHECK(first.valid && first.is_estimated && first.battery_percent == 40 && !first.cached_reading);
+    CHECK(!feature_writes && !output_writes);
+    octans_hid_close(&empty);
+
+    /* 仅被动中止不补发恢复 Output，普通关闭仍保留原有恢复行为。 */
+    for (uint8_t phase = 2u; phase <= 3u; ++phase) {
+        octans_razer_race_capture_t capture = {.phase=phase, .restored=0};
+        capture.dev.can_read = capture.dev.can_write = 1;
+        output_writes = 0;
+        octans_proto_razer_race_abort(&capture);
+        CHECK(!capture.dev.can_read && !capture.dev.can_write && !capture.restored);
+        CHECK(!output_writes);
+        capture = (octans_razer_race_capture_t){.phase=phase, .restored=0};
+        capture.dev.can_read = capture.dev.can_write = 1;
+        capture.dev.input_len = capture.dev.output_len = 64u;
+        output_writes = 0;
+        octans_proto_razer_race_close(&capture);
+        CHECK(output_writes == 1);
+    }
+    devices[0] = saved;
+    present = saved_present;
+    command = saved_command;
+    opens = saved_opens;
+    closes = saved_closes;
+    passive_push = 0;
+    replay = 0;
+}
+
 static void test_g435(void) {
     CHECK(octans_proto_skip_generic(0x046D, 0x0ACB));
     CHECK(!octans_proto_skip_generic(0x046D, 0x0ADF));
@@ -723,6 +908,8 @@ int main(void) {
     test_reconnect(ini);
     test_auto(dir);
     test_g435();
+    test_battery_query_modes();
+    test_passive_zero_write();
     test_a7_dock();
     test_receiver_io();
     octans_hid_set_stop_event(NULL);

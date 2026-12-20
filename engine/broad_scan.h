@@ -73,6 +73,7 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
                                   int *group_hit,
                                   octans_broad_cache_t *cache,
                                   octans_broad_pending_t *pending,
+                                  octans_battery_query_mode_t query_mode,
                                   int debug_log,
                                   octans_proto_reading_t *out_readings,
                                   size_t max_readings);

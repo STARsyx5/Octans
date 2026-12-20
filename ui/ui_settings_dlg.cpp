@@ -33,6 +33,7 @@ enum SettingsHit : int {
     SET_HIT_DISPLAY_MODE,
     SET_HIT_TASKBAR_MONITOR,
     SET_HIT_POLL_INTERVAL,
+    SET_HIT_BATTERY_QUERY_MODE,
     SET_HIT_ANCHOR,
     SET_HIT_CAPSULE_SLIDER,
     SET_HIT_NUMBERS,
@@ -139,6 +140,7 @@ struct SettingsState {
     D2D1_RECT_F rc_display_mode = {};
     D2D1_RECT_F rc_taskbar_monitor = {};
     D2D1_RECT_F rc_poll_interval = {};
+    D2D1_RECT_F rc_battery_query_mode = {};
     D2D1_RECT_F rows[RowCount] = {};
     D2D1_RECT_F rc_details = {}, rc_mode_track = {}, rc_numbers = {}, rc_bold = {}, rc_gap = {};
 
@@ -243,7 +245,15 @@ static void LayoutSettings(SettingsState &s, float max_logical_h = 0.0f) {
     s.rc_transparency = MakeRect(22, s.rc_radius.bottom, w - 22, s.rc_radius.bottom + radius_h);
     const float poll_y = s.rc_details.bottom + 6 * s.expanded;
     s.rc_poll_interval = MakeRect(card_l + 4, poll_y + 4, card_r - 4, poll_y + dropdown - 4);
-    s.rc_display_card = MakeRect(card_l, mode_y, card_r, poll_y + dropdown);
+    if (!s.id[0]) {
+        const float query_mode_y = poll_y + dropdown;
+        s.rc_battery_query_mode = MakeRect(card_l + 4, query_mode_y + 4,
+                                           card_r - 4, query_mode_y + dropdown - 4);
+        s.rc_display_card = MakeRect(card_l, mode_y, card_r, query_mode_y + dropdown);
+    } else {
+        s.rc_battery_query_mode = {};
+        s.rc_display_card = MakeRect(card_l, mode_y, card_r, poll_y + dropdown);
+    }
     if (s.id[0]) {
         s.logical_h = s.rc_display_card.bottom + (compact ? 10 : 16);
         return;
@@ -926,6 +936,41 @@ static void ShowPollIntervalDropdown(SettingsState &s) {
     }
 }
 
+static const wchar_t *BatteryQueryModeLabel(octans_battery_query_mode_t mode) {
+    switch (mode) {
+    case OCTANS_BATTERY_QUERY_PASSIVE_ONLY: return Tr(STR_BATTERY_QUERY_PASSIVE);
+    case OCTANS_BATTERY_QUERY_ACTIVE_ONLY: return Tr(STR_BATTERY_QUERY_ACTIVE);
+    default: return Tr(STR_BATTERY_QUERY_AUTO);
+    }
+}
+
+static void ShowBatteryQueryModeDropdown(SettingsState &s) {
+    if (s.id[0]) return;
+    static const StrId labels[] = {
+        STR_BATTERY_QUERY_AUTO, STR_BATTERY_QUERY_PASSIVE, STR_BATTERY_QUERY_ACTIVE
+    };
+    DropdownItem items[ARRAYSIZE(labels)] = {};
+    for (size_t i = 0; i < ARRAYSIZE(labels); ++i) {
+        wcsncpy(items[i].label, Tr(labels[i]), ARRAYSIZE(items[i].label) - 1);
+        items[i].selected = static_cast<int>(GetState().battery_query_mode) == static_cast<int>(i);
+    }
+    s.open_dropdown_hit = SET_HIT_BATTERY_QUERY_MODE;
+    bool outside = false;
+    int chosen = ShowSettingsDropdown(s, s.rc_battery_query_mode, items,
+                                      static_cast<int>(ARRAYSIZE(items)), &outside);
+    if (chosen >= 0 && static_cast<size_t>(chosen) < ARRAYSIZE(labels))
+        ActionSetBatteryQueryMode(static_cast<octans_battery_query_mode_t>(chosen));
+    if (outside && chosen < 0) {
+        DismissSettings(s);
+        return;
+    }
+    if (!s.done && s.hwnd) {
+        SetForegroundWindow(s.hwnd);
+        SetActiveWindow(s.hwnd);
+        RepaintSettings(s);
+    }
+}
+
 static void DrawSettingsSlidersGlyph(
     ID2D1RenderTarget *rt,
     ID2D1Brush *brush,
@@ -1484,6 +1529,12 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
             draw_dropdown_row(s.rc_poll_interval, SET_HIT_POLL_INTERVAL, Tr(STR_POLL_INTERVAL),
                               !s.id[0] && HasCustomField(DISP_POLL) ? Tr(STR_PER_DEVICE) : poll_interval);
             if (!s.id[0]) {
+                b->SetColor(div_col);
+                rt->DrawLine(MakePt(s.rc_display_card.left + 12, s.rc_battery_query_mode.top - 3),
+                             MakePt(s.rc_display_card.right - 12, s.rc_battery_query_mode.top - 3), b.Get(), 1);
+                draw_dropdown_row(s.rc_battery_query_mode, SET_HIT_BATTERY_QUERY_MODE,
+                                  Tr(STR_BATTERY_QUERY_MODE),
+                                  BatteryQueryModeLabel(GetState().battery_query_mode));
                 for (int i = 0; i < RowCount; ++i) {
                     const auto &row = s.rows[i];
                     const int entry = SET_HIT_LANGUAGE + i;
@@ -1667,6 +1718,7 @@ static int HitTestSettings(const SettingsState &s, float dx, float dy) {
     }
     if (PtInS(s.rc_mode_track, dx, dy)) return SET_HIT_DISPLAY_MODE;
     if (PtInS(s.rc_poll_interval, dx, dy)) return SET_HIT_POLL_INTERVAL;
+    if (!s.id[0] && PtInS(s.rc_battery_query_mode, dx, dy)) return SET_HIT_BATTERY_QUERY_MODE;
     if (s.prefs.display_mode != DISPLAY_MODE_TRAY_ONLY && PtInS(s.rc_details, dx, dy)) {
         if (PtInS(s.rc_taskbar_monitor, dx, dy)) return SET_HIT_TASKBAR_MONITOR;
         if (PtInS(s.rc_anchor, dx, dy)) return SET_HIT_ANCHOR;
@@ -2065,6 +2117,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     ShowTaskbarMonitorDropdown(*s);
                 } else if (hz == SET_HIT_POLL_INTERVAL) {
                     ShowPollIntervalDropdown(*s);
+                } else if (hz == SET_HIT_BATTERY_QUERY_MODE) {
+                    ShowBatteryQueryModeDropdown(*s);
                 } else if (hz == SET_HIT_ANCHOR || hz == SET_HIT_NEBULA) {
                     ShowAppearanceDropdown(*s, hz);
                 } else if (hz == SET_HIT_NUMBERS || hz == SET_HIT_BOLD || hz == SET_HIT_BACKGROUND) {
@@ -2120,7 +2174,9 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 } else if (s->focused_hit == SET_HIT_RADIUS) {
                     s->focused_hit = SET_HIT_TRANSPARENCY;
                 } else if (s->focused_hit == SET_HIT_POLL_INTERVAL) {
-                    s->focused_hit = s->id[0] ? SET_HIT_NONE : SET_HIT_LANGUAGE;
+                    s->focused_hit = s->id[0] ? SET_HIT_NONE : SET_HIT_BATTERY_QUERY_MODE;
+                } else if (s->focused_hit == SET_HIT_BATTERY_QUERY_MODE) {
+                    s->focused_hit = SET_HIT_LANGUAGE;
                 } else if (s->focused_hit >= SET_HIT_LANGUAGE && s->focused_hit < SET_HIT_FEEDBACK) {
                     ++s->focused_hit;
                 } else {
@@ -2192,6 +2248,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
                 if (s->focused_hit == SET_HIT_POLL_INTERVAL) {
                     ShowPollIntervalDropdown(*s);
+                    return 0;
+                }
+                if (s->focused_hit == SET_HIT_BATTERY_QUERY_MODE) {
+                    ShowBatteryQueryModeDropdown(*s);
                     return 0;
                 }
                 if (s->focused_hit >= SET_HIT_AGENT && s->focused_hit <= SET_HIT_FEEDBACK) {

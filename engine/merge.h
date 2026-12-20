@@ -7,6 +7,8 @@
 #include "frame.h"
 #include "octans_core.h"
 
+struct octans_hid_info;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -24,6 +26,8 @@ typedef struct octans_device_slot {
     char poll_group[2][64];
     uint16_t poll_channel[2];
     octans_device_view_t view;
+    int retain_when_idle;      /**< 仅被动模式下，设备仍连接时保留最后一次有效电量。 */
+    int prune_when_missing;    /**< 仅被动模式的完整枚举确认设备已拔除。 */
     uint64_t last_seen_ms;
     uint64_t last_valid_ms;
     char last_stable_id[64];
@@ -60,6 +64,9 @@ void octans_merge_apply(octans_merge_state_t *m,
                         const octans_proto_reading_t *readings,
                         size_t count,
                         uint64_t now_ms);
+void octans_merge_set_retain_when_idle(octans_merge_state_t *m,
+                                       const struct octans_hid_info *ifaces,
+                                       size_t iface_count);
 
 /** Preview live readings on a disposable copy without aging unrelated devices. */
 void octans_merge_apply_preview(octans_merge_state_t *copy, const octans_proto_reading_t *live,

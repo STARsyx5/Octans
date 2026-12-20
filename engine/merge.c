@@ -1,5 +1,6 @@
 #include "merge.h"
 #include "prototable.h"
+#include "../core/hid_enum.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -726,6 +727,8 @@ static void apply_readings(octans_merge_state_t *m,
                 s->last_valid_ms = now_ms;
             s->missed_basilisk = 0;
             s->drop_when_missing = r->drop_when_missing;
+            s->retain_when_idle = 0;
+            s->prune_when_missing = 0;
             if (r->stable_id[0]) {
                 strncpy(s->last_stable_id, r->stable_id, sizeof(s->last_stable_id) - 1);
                 s->last_stable_id[sizeof(s->last_stable_id) - 1] = '\0';
@@ -879,10 +882,15 @@ static void apply_readings(octans_merge_state_t *m,
         if (!m->slots[i].in_use) continue;
         if (m->slots[i].poll_deferred) continue;
         if (!updated_this_tick[i]) {
+            if (m->slots[i].retain_when_idle) {
+                /* 设备仍连接但不再主动查询：保留最后有效电量，不伪造新时间戳。 */
+                m->slots[i].last_seen_ms = now_ms;
+                continue;
+            }
             /* Pure Windows Bluetooth slots (bt:*) and drop_when_missing slots are gated by live
              * connection state; drop them promptly on disconnect rather than lingering 5 min. */
-            if (!m->slots[i].drop_when_missing && !is_bt_id(m->slots[i].view.id) &&
-                m->slots[i].last_valid_ms > 0 &&
+            if (!m->slots[i].prune_when_missing && !m->slots[i].drop_when_missing &&
+                !is_bt_id(m->slots[i].view.id) && m->slots[i].last_valid_ms > 0 &&
                 (now_ms - m->slots[i].last_valid_ms) <= OCTANS_ASLEEP_KEEP_MS) {
                 /* Rapoo 2.4G mice (passive Report 0x07 push & Gen-1 0xBA), Razer 2.4G devices,
                  * and Darmoshark FF30 can miss single 15s poll windows while actively
@@ -897,6 +905,35 @@ static void apply_readings(octans_merge_state_t *m,
                 m->slots[i].in_use = 0;
             }
         }
+    }
+}
+
+void octans_merge_set_retain_when_idle(octans_merge_state_t *m,
+                                       const octans_hid_info_t *ifaces,
+                                       size_t iface_count) {
+    if (!m) return;
+    for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
+        octans_device_slot_t *s = &m->slots[i];
+        if (!s->in_use) {
+            s->retain_when_idle = 0;
+            s->prune_when_missing = 0;
+            continue;
+        }
+        int present = 0;
+        for (size_t bus = 0; bus < 2 && !present; ++bus) {
+            if (!s->poll_group[bus][0]) continue;
+            for (size_t k = 0; k < iface_count; ++k)
+                if (!strcmp(s->poll_group[bus], ifaces[k].group_key)) { present = 1; break; }
+        }
+        /* 蓝牙和 XInput 仍按各自实时连接状态更新；厂商 HID 无样本时保留缓存。 */
+        if (is_bt_id(s->view.id) || strncmp(s->view.id, "xinput:", 7) == 0) {
+            s->retain_when_idle = 0;
+            s->prune_when_missing = 0;
+            continue;
+        }
+        s->retain_when_idle = present;
+        /* 仅被动模式以本次完整枚举为准，设备拔除后不再进入普通休眠保留期。 */
+        s->prune_when_missing = !present;
     }
 }
 

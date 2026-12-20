@@ -394,6 +394,7 @@ struct UiState : DisplayPrefs {
 
     /* Lightweight daily background version check (read-only, user-toggleable) */
     bool auto_check_updates = true;
+    octans_battery_query_mode_t battery_query_mode = OCTANS_BATTERY_QUERY_AUTO;
     uint64_t last_update_check_sec = 0;
     bool update_available = false;
     bool update_check_running = false;
@@ -502,6 +503,7 @@ void ActionSavePanelPosition(int x, int y);
 void ActionToggleAutostart();
 void ActionToggleAutoCheckUpdates();
 void ActionSetPollIntervalSeconds(int seconds, const char *id);
+void ActionSetBatteryQueryMode(octans_battery_query_mode_t mode);
 void ActionSetThemeMode(ThemeMode mode);
 
 void ActionTaskbarLeftClick(int anchor_x, int anchor_y, const char *device_id);

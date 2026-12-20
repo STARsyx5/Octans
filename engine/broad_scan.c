@@ -301,6 +301,7 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
                                   int *group_hit,
                                   octans_broad_cache_t *cache,
                                   octans_broad_pending_t *pending,
+                                  octans_battery_query_mode_t query_mode,
                                   int debug_log,
                                   octans_proto_reading_t *out_readings,
                                   size_t max_readings) {
@@ -326,7 +327,13 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
         if (cand_n == 0) continue;
 
         int hit_this_iface = 0;
+        size_t allowed_candidates = 0;
         for (size_t c = 0; c < cand_n; ++c) {
+            octans_user_rule_t capability = {0};
+            capability.template_variant = cands[c];
+            if (!octans_battery_query_mode_allows(query_mode,
+                                                  octans_user_rule_is_passive(&capability))) continue;
+            ++allowed_candidates;
             octans_user_rule_t probe_rule;
             memset(&probe_rule, 0, sizeof(probe_rule));
             snprintf(probe_rule.section, sizeof(probe_rule.section), "broad_%04x", (unsigned)info->vid);
@@ -371,8 +378,8 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
             }
         }
 
-        if (!hit_this_iface) {
-            /* If no more matching unhit vendor interfaces remain in this group, negative-cache it. */
+        if (!hit_this_iface && allowed_candidates) {
+            /* 若当前模式没有任何允许的候选，不把模式门控误记为设备无响应。 */
             int has_more_in_group = 0;
             for (size_t k = i + 1; k < iface_count; ++k) {
                 if (strcmp(ifaces[k].group_key, info->group_key) == 0 &&

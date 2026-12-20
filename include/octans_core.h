@@ -51,6 +51,7 @@ typedef void (*octans_ui_notify_fn)(const octans_device_view_t *devices, size_t 
 typedef struct octans_config {
     uint32_t poll_interval_ms;    /**< Default poll interval (0 = 15000 ms). */
     uint32_t passive_listen_ms;   /**< Passive listen budget per silent device (0 = 250 ms). */
+    octans_battery_query_mode_t battery_query_mode; /**< 厂商电量读取策略。 */
     int debug_log;                /**< Non-zero to log diagnostics to stderr. */
     octans_ui_notify_fn ui_notify; /**< Optional UI push hook (NULL for headless CLI). */
 } octans_config_t;
@@ -63,6 +64,11 @@ uint32_t octans_normalize_poll_interval_ms(uint32_t poll_interval_ms);
 
 /** Update the background HID poll interval on the engine's polling thread. */
 int octans_engine_set_poll_interval_ms(octans_engine_t *eng, uint32_t poll_interval_ms);
+octans_battery_query_mode_t octans_normalize_battery_query_mode(int mode);
+int octans_battery_query_mode_allows(octans_battery_query_mode_t mode, int is_passive);
+/* 工作线程调用：切换后清理未知探测缓存与旧会话，保留已有电量。 */
+int octans_engine_set_battery_query_mode(octans_engine_t *eng, octans_battery_query_mode_t mode);
+octans_battery_query_mode_t octans_engine_get_battery_query_mode(const octans_engine_t *eng);
 
 /* Worker thread only. A settings edit re-arms deadlines without querying devices. */
 int octans_engine_reload_intervals(octans_engine_t *eng, uint64_t now_ms);

@@ -7575,6 +7575,13 @@ uint32_t octans_proto_razer_race_step(octans_razer_race_capture_t *capture, unsi
     }
 }
 
+void octans_proto_razer_race_abort(octans_razer_race_capture_t *capture) {
+    if (!capture) return;
+    octans_hid_close(&capture->dev);
+    capture->phase = RACE_FINISHED;
+    capture->restored = 0;
+}
+
 void octans_proto_razer_race_close(octans_razer_race_capture_t *capture) {
     if (capture->phase == RACE_SAMPLE || capture->phase == RACE_RESTORE) {
         uint8_t request[64];
@@ -7713,6 +7720,40 @@ int octans_proto_poll_aula_sc900(const proto_entry_t *e, const octans_hid_info_t
     latest->valid = 1;
     latest->drop_when_missing = 1;
     return 1;
+}
+
+int octans_proto_poll_aula_sc900_passive(const proto_entry_t *e,
+                                         const octans_hid_info_t *info,
+                                         octans_hid_dev_t *dev,
+                                         octans_proto_reading_t *latest) {
+    if (!e || !info || !dev || !latest || info->is_system_exclusive) return 0;
+    if (!dev->can_read) {
+        init_reading_from_entry(e, info, latest);
+        if (octans_hid_open(info->path, 0, 1, dev) < 0 || !dev->can_read || dev->input_len != 33u) {
+            octans_hid_close(dev);
+            return 0;
+        }
+    }
+    int updated = 0;
+    uint8_t buf[33];
+    for (int i = 0; i < 32; ++i) {
+        int n = octans_hid_read_input(dev, buf, sizeof(buf), i ? 1u : 2200u);
+        if (n < 0) {
+            octans_hid_close(dev);
+            latest->valid = 0;
+            return 0;
+        }
+        if (!n) break;
+        if (octans_proto_parse_aula_sc900(buf, (size_t)n, latest) ||
+            octans_proto_parse_incott_push(buf, (size_t)n, latest)) {
+            octans_incott_g24_estimate(info, latest);
+            updated = 1;
+        }
+    }
+    /* 没有新样本时保留数值，但必须标记为缓存，不能刷新真实样本时间。 */
+    latest->cached_reading = latest->valid && !updated;
+    latest->drop_when_missing = 1;
+    return latest->valid;
 }
 
 /* Synapse 4 DualLink uses a five-bit sequence (0..30) with a separate

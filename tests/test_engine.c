@@ -1557,6 +1557,49 @@ static void test_independent_polling(void) {
     ASSERT_TRUE(!m.slots[0].in_use);
 }
 
+static void test_battery_query_mode(void) {
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_AUTO,
+                  octans_normalize_battery_query_mode(-1));
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_AUTO,
+                  octans_normalize_battery_query_mode(99));
+    ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_AUTO, 0));
+    ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_AUTO, 1));
+    ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_PASSIVE_ONLY, 1));
+    ASSERT_TRUE(!octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_PASSIVE_ONLY, 0));
+    ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_ACTIVE_ONLY, 0));
+    ASSERT_TRUE(!octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_ACTIVE_ONLY, 1));
+
+    octans_config_t cfg = {0};
+    cfg.battery_query_mode = OCTANS_BATTERY_QUERY_PASSIVE_ONLY;
+    octans_engine_t *eng = octans_engine_create(&cfg);
+    ASSERT_TRUE(eng != NULL);
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_PASSIVE_ONLY,
+                  octans_engine_get_battery_query_mode(eng));
+    ASSERT_EQ_INT(OCTANS_ERR_INVALID_ARG, octans_engine_set_battery_query_mode(NULL, 0));
+    ASSERT_EQ_INT(OCTANS_OK, octans_engine_set_battery_query_mode(
+                  eng, OCTANS_BATTERY_QUERY_ACTIVE_ONLY));
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_ACTIVE_ONLY,
+                  octans_engine_get_battery_query_mode(eng));
+    octans_engine_destroy(eng);
+
+    octans_user_rule_t rule = {0};
+    rule.template_variant = VAR_RAPOO_MOUSE_R7;
+    ASSERT_TRUE(octans_user_rule_is_passive(&rule));
+    rule.template_variant = VAR_ATK_54L15_64B;
+    ASSERT_TRUE(!octans_user_rule_is_passive(&rule));
+    rule.template_variant = VAR_NONE;
+    rule.tx = TX_LISTEN;
+    ASSERT_TRUE(octans_user_rule_is_passive(&rule));
+    ASSERT_TRUE(!octans_user_rule_is_passive(NULL));
+
+    octans_config_t defaults = {0};
+    defaults.battery_query_mode = (octans_battery_query_mode_t)99;
+    eng = octans_engine_create(&defaults);
+    ASSERT_TRUE(eng != NULL);
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_AUTO, octans_engine_get_battery_query_mode(eng));
+    octans_engine_destroy(eng);
+}
+
 static void test_poll_interval_config(void) {
     ASSERT_EQ_INT((int)OCTANS_MIN_POLL_INTERVAL_MS, (int)octans_normalize_poll_interval_ms(0u));
     ASSERT_EQ_INT((int)OCTANS_MIN_POLL_INTERVAL_MS, (int)octans_normalize_poll_interval_ms(1000u));
@@ -14282,6 +14325,7 @@ int main(void) {
     test_monka_mk6075pro_24g();
     test_eweadn_smart875();
     test_poll_interval_config();
+    test_battery_query_mode();
     test_independent_polling();
     test_leadjoy_xeno_pro();
     test_aula_l5_receiver();

@@ -396,6 +396,8 @@ size_t octans_user_rules_load_file(const wchar_t *ini_path,
     return n;
 }
 
+static int find_template_entry(octans_proto_variant_t var, proto_entry_t *out);
+
 int octans_user_rule_matches_iface(const octans_user_rule_t *r,
                                    const octans_hid_info_t *info) {
     if (!r || !info) return 0;
@@ -405,6 +407,16 @@ int octans_user_rule_matches_iface(const octans_user_rule_t *r,
     if (r->usage != 0u && info->usage != r->usage) return 0;
     if (r->interface_num >= 0 && info->interface_num != r->interface_num) return 0;
     return 1;
+}
+
+int octans_user_rule_is_passive(const octans_user_rule_t *r) {
+    if (!r) return 0;
+    if (r->template_variant != VAR_NONE) {
+        proto_entry_t entry;
+        if (find_template_entry(r->template_variant, &entry))
+            return octans_proto_entry_is_passive(&entry);
+    }
+    return r->tx == TX_LISTEN;
 }
 
 int octans_user_rule_build_req(const octans_user_rule_t *r,

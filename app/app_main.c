@@ -143,6 +143,14 @@ static uint32_t get_configured_poll_interval_ms(void) {
     return octans_normalize_poll_interval_ms((uint32_t)seconds * 1000u);
 }
 
+static octans_battery_query_mode_t get_configured_battery_query_mode(void) {
+    wchar_t dir[MAX_PATH] = {};
+    wchar_t ini[MAX_PATH] = {};
+    get_config_ini_path(dir, ini);
+    return octans_normalize_battery_query_mode(
+        (int)GetPrivateProfileIntW(L"General", L"BatteryQueryMode", 0, ini));
+}
+
 /* Installer entry points share the same per-user task and Run fallback. */
 extern int octans_refresh_autostart(int first);
 extern int octans_autostart_status(void);
@@ -424,6 +432,7 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
         LONG requests = InterlockedExchange(&app->rescan_requests, 0);
         if (requests || GetTickCount64() >= app->poll_sched.next_poll_ms) {
             uint32_t interval_ms = get_configured_poll_interval_ms();
+            octans_battery_query_mode_t query_mode = get_configured_battery_query_mode();
             uint64_t changed_at = GetTickCount64();
             if ((requests || reload) && octans_engine_reload_intervals(app->eng, changed_at)) {
                 app->poll_sched.next_poll_ms = octans_engine_next_poll(app->eng, changed_at + interval_ms);
@@ -436,6 +445,8 @@ static DWORD WINAPI backend_worker_proc(LPVOID param) {
                  * Never consume a simultaneous hotplug or manual request. */
                 requests &= ~RESCAN_UI;
             }
+            if (octans_engine_get_battery_query_mode(app->eng) != query_mode)
+                octans_engine_set_battery_query_mode(app->eng, query_mode);
         }
         int recheck = retry_at && GetTickCount64() >= retry_at;
         int due = GetTickCount64() >= app->poll_sched.next_poll_ms;
@@ -638,6 +649,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, PWSTR cmdline, int show) {
     octans_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.poll_interval_ms = get_configured_poll_interval_ms();
+    cfg.battery_query_mode = get_configured_battery_query_mode();
     octans_poll_schedule_init(&g_app.poll_sched, GetTickCount64(), cfg.poll_interval_ms);
     cfg.passive_listen_ms = 250u;
     cfg.debug_log = 0;

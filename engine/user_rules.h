@@ -86,6 +86,8 @@ size_t octans_user_rules_load_file(const wchar_t *ini_path,
 /** Check whether a user rule matches an enumerated HID interface. */
 int octans_user_rule_matches_iface(const octans_user_rule_t *r,
                                    const octans_hid_info_t *info);
+/* 模板规则沿用对应协议的被动能力；自定义 listen 规则也视为被动。 */
+int octans_user_rule_is_passive(const octans_user_rule_t *r);
 
 /** Build outgoing request buffer for a custom byte rule (`out_len` receives final packet length). */
 int octans_user_rule_build_req(const octans_user_rule_t *r,
