@@ -93,6 +93,7 @@ $coreSources = @(
 )
 $engineSources = @(
     "engine\frame.c",
+    "engine\atk_model.c",
     "engine\sony_h9.c",
     "engine\misiom.c",
     "engine\hidpp.c",
@@ -227,6 +228,15 @@ $scanArgs = $cFlags + @("tests\test_device_scan.c", "-o", "build\test_device_sca
 if ($LASTEXITCODE -ne 0) { throw "Device scan test compilation failed." }
 & .\build\test_device_scan.exe
 if ($LASTEXITCODE -ne 0) { throw "Device scan tests failed." }
+
+# ATK 型号查询、协议族映射和同型号多接收器身份回归。
+$atkTestArgs = $uiFlags + @("-mconsole", "-Iengine", "-Icore", "tests\test_atk_model.cpp",
+    "-o", "build\test_atk_model.exe", "-Wl,--gc-sections") +
+    @($appObjs | Where-Object { $_ -ne $resObj -and $_ -notlike "*\app_main.o" }) + $backendLibs
+& clang++ @atkTestArgs
+if ($LASTEXITCODE -ne 0) { throw "ATK model test compilation failed." }
+& .\build\test_atk_model.exe
+if ($LASTEXITCODE -ne 0) { throw "ATK model tests failed." }
 
 $linkFlags = @("-mwindows", "-municode", "-nostdlib++", "-Wl,--gc-sections")
 if (-not $DebugBuild) {

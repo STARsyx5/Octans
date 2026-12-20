@@ -5,6 +5,7 @@
 
 #define OCTANS_PROTOTABLE_IMPL
 #include "family_request.h"
+#include "atk_model.h"
 #include "proto_obf.h"
 #include "../core/hid_dev.h"
 #include "../core/hid_parse.h"
@@ -7458,6 +7459,11 @@ static void init_reading_from_entry(const proto_entry_t *e,
         }
         snprintf(r->stable_id, sizeof(r->stable_id), "%04x:%s", info->vid, info->group_key);
     }
+    if ((e->variant == VAR_ATK_COMPX_8K || e->variant == VAR_ATK_PHANTOM_8K) &&
+        info->group_key[0]) {
+        octans_atk_format_stable_id(info->group_key, r->stable_id, sizeof(r->stable_id));
+        r->merge_by_stable_id = 1;
+    }
     /* #172 includes a working original Rainy 75 wired capture. Keep its
      * existing transport and stable ID, and pair it with the 5088 card. */
     if (info->vid == 0x320F && info->pid == 0x5055 && e->variant == VAR_KB_ATK_EVISION &&
@@ -8187,13 +8193,6 @@ static int hid_query_tx_ctx(octans_hid_dev_t *dev,
     return rc == 0 && hid_read_matching_response(dev, tries, tms, min_len, parse, ctx, out);
 }
 
-static int atk_l1_identity(const uint8_t *b, size_t len, void *ctx, octans_proto_reading_t *out) {
-    int *zero = (int *)ctx;
-    if (!octans_proto_parse_atk_l1_model(b, len, zero)) return 0;
-    if (*zero) wcscpy(out->name, L"ATK ZERO");
-    return 1;
-}
-
 static int parse_atk_link(const uint8_t *buf, size_t len, void *ctx, octans_proto_reading_t *out) {
     (void)ctx;
     int online = 0;
@@ -8203,6 +8202,31 @@ static int parse_atk_link(const uint8_t *buf, size_t len, void *ctx, octans_prot
         out->power_state = OCTANS_PWR_SLEEPING;
     }
     return 1;
+}
+
+/* 仅按匹配协议解析 CID/MID；未知编号保留接收器原名称，不强行猜测。 */
+static int parse_atk_compx_model(const uint8_t *buf, size_t len, void *ctx, octans_proto_reading_t *out) {
+    (void)out;
+    octans_atk_model_t parsed;
+    if (!octans_atk_parse_compx_model(buf, len, &parsed) ||
+        !octans_atk_model_lookup(parsed.cid, parsed.mid, &parsed)) return 0;
+    if (ctx) *(octans_atk_model_t *)ctx = parsed;
+    return 1;
+}
+
+static int parse_atk_nordic_model(const uint8_t *buf, size_t len, void *ctx, octans_proto_reading_t *out) {
+    (void)out;
+    octans_atk_model_t parsed;
+    if (!octans_atk_parse_nordic_model(buf, len, &parsed) ||
+        !octans_atk_nordic_model_lookup(parsed.cid, parsed.mid, &parsed)) return 0;
+    if (ctx) *(octans_atk_model_t *)ctx = parsed;
+    return 1;
+}
+
+/* 型号只覆盖显示名称；稳定身份继续包含物理接口，避免同型号接收器互相合并。 */
+static void apply_atk_model(octans_proto_reading_t *out, const octans_atk_model_t *model,
+                            const octans_hid_info_t *info) {
+    octans_atk_apply_model(out, model, info ? info->group_key : NULL);
 }
 
 int octans_proto_parse_atk_compx_battery(const uint8_t *buf, size_t len, octans_proto_reading_t *out) {
@@ -9462,6 +9486,13 @@ static int run_feature_or_output_live(const proto_entry_t *e,
             ok = hid_query_tx_ctx(&dev, 3, req, 64, 4, 180, -64, wrap_plain_parse,
                                   (void *)octans_proto_parse_scyrox_card, out);
     } else if (e->variant == VAR_ATK_COMPX_8K && dev.output_len == 17u && dev.can_read) {
+        octans_atk_model_t model = {0};
+        uint8_t model_req[17];
+        octans_atk_build_compx_model(model_req);
+        /* 型号查询与电量查询相互独立；失败时仍按原流程读取电量。 */
+        if (hid_query_tx_ctx(&dev, 2, model_req, sizeof(model_req), 3, 180u, 17,
+                             parse_atk_compx_model, &model, out))
+            apply_atk_model(out, &model, info);
         if (!(e->flags & PROTO_F_WIRED)) {
             octans_proto_build_compx(3, req);
             ok = hid_query_tx_ctx(&dev, 2, req, 17, 3, 220, -17, parse_atk_link, NULL, out);
@@ -9494,13 +9525,20 @@ static int run_feature_or_output_live(const proto_entry_t *e,
         if (e->variant == VAR_ATK_PHANTOM_8K && dev.input_len == 64u && dev.output_len == 64u && dev.can_read) {
             int l1 = info->pid == 0x1155u;
             int wired = info->pid == 0x1154u;
+            octans_atk_model_t model = {0};
             int zero = 0;
-            if (l1) {
-                octans_proto_build_zero(0x4A, 0, req);
-                (void)hid_query_tx_ctx(&dev, 3, req, 64, 6, 150, -13, atk_l1_identity, &zero, out);
+            if (l1 || info->pid == 0x12F5u || info->pid == 0x124Fu) {
+                uint8_t model_req[64];
+                octans_atk_build_nordic_model(model_req);
+                if (hid_query_tx_ctx(&dev, 3, model_req, sizeof(model_req), 6, 150u, -13,
+                                     parse_atk_nordic_model, &model, out)) {
+                    apply_atk_model(out, &model, info);
+                    /* L1 共用接口：仅已确认的 ZERO 才沿用充电查询条件。 */
+                    zero = model.cid == 1u && model.mid == 1u;
+                }
             }
-            /* L1 is shared. Keep the existing read-only 07 query and generic
-             * product name for other pairings or a missing identity response. */
+            /* L1 身份未知时保留原有只读 07 查询和通用产品名；
+             * 已知 ZERO 或型号查询失败的其他接收器仍按原流程读取。 */
             if (wired) octans_proto_build_zero(7, 1, req);
             else octans_proto_build_atk_phantom(7, req);
             ok = hid_query_out_parse(&dev, req, 64u, 6, 150u, l1 || wired ? -8 : 8,

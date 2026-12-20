@@ -100,7 +100,7 @@
 | **戴记严选 GM3323D / GM3324D Pro** | 2.4G 接收器，电量按 10% 分档显示 |
 | **机械师 Machenike / 雷神 ThundeRobot / 因科特 INCOTT / 攻击鲨 Attack Shark / 血手幽灵 Bloody / RK & Bytech 916** | 机械师 L8 MAX / **L7 Arctic · L7 Mix**、雷神 **ML903 星闪版** / ML9 mini / X7s Pro·Max·Ultra；因科特 **G23 Pro** / G23 / G24 / Ghero / Zero；攻击鲨 G3 Pro / X11 / X3 / **X3 Max** / X6 / R1；血手幽灵 SG5 Pro 8K；**RK（Royal Kludge）/ ROYALAXE（御斧）R65 / RK987 / R87 Pro V2（2.4G）/ **ROYALAXE R87（25A7:2420）** / R98Pro V2 / M87**与 Bytech 916 平台键盘（VGN V98Pro V3 / V87 V2 / V108、GravaStar 等） |
 | **LunaFury** | LUNA33 EVO（2.4G，社区实测） |
-| **由刃 / 赛洛斯 / 雷柏 / ATK / VGN** | 破荒零 PONG ZERO、V12L / V12M / V12L Ultra / V12M Ultra / V6S / V8s / V10 / LX08、VT3S V2 / VT6 MAX 和多款 Air MAX V2、ATK 8K M、F1 V3 皮卡丘版（有线）、Falcon 3 Extreme+。部分新增连接方式待实测 |
+| **由刃 / 赛洛斯 / 雷柏 / ATK / VGN** | 破荒零 PONG ZERO、V12L / V12M / V12L Ultra / V12M Ultra / V6S / V8s / V10 / LX08、VT3S V2 / VT6 MAX 和多款 Air MAX V2、ATK ARC 01 ULTIMATE+ / PHANTOM ULTIMATE / ZERO / 8K M、F1 V3 皮卡丘版（有线）、Falcon 3 Extreme+。ATK 按 Compx 与 Nordic 两套协议读取真实型号，同型号多接收器独立显示。部分新增连接方式待实测 |
 | **竹林鸟 ZhuAudio** | ZG4 无线耳机（2.4G） |
 | **ilovbee / 弱水时砂 / 北通** | B75pro 键盘、浩天使耳机（左耳、右耳和充电仓分项电量）、鲲鹏 40 KP40A 手柄 |
 | **图阁 TOGAR / 惠普 HP** | **图阁 T9 / T9 2.0 / T9-TFT / T9 RGB** 键盘（有线）、**惠普工程师 1** 鼠标（2.4G） |
