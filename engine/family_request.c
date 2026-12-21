@@ -7548,6 +7548,7 @@ void octans_proto_razer_race_reading(const proto_entry_t *entry, const octans_hi
     init_reading_from_entry(entry, info, out);
     out->merge_by_stable_id = 1;
     out->drop_when_missing = 1;
+    strcpy(out->poll_group, info->group_key);
     /* The full HID path distinguishes separate receivers with the same product name. */
     uint64_t hash = UINT64_C(14695981039346656037);
     for (const wchar_t *c = info->path; *c; ++c) {
@@ -7636,6 +7637,13 @@ uint32_t octans_proto_razer_race_step(octans_razer_race_capture_t *capture, unsi
     default:
         return UINT32_MAX;
     }
+}
+
+void octans_proto_razer_race_abort(octans_razer_race_capture_t *capture) {
+    if (!capture) return;
+    octans_hid_close(&capture->dev);
+    capture->phase = RACE_FINISHED;
+    capture->restored = 0;
 }
 
 void octans_proto_razer_race_close(octans_razer_race_capture_t *capture) {
@@ -7776,6 +7784,43 @@ int octans_proto_poll_aula_sc900(const proto_entry_t *e, const octans_hid_info_t
     latest->valid = 1;
     latest->drop_when_missing = 1;
     return 1;
+}
+
+int octans_proto_poll_aula_sc900_passive(const proto_entry_t *e,
+                                         const octans_hid_info_t *info,
+                                         octans_hid_dev_t *dev,
+                                         octans_proto_reading_t *latest) {
+    if (!e || !info || !dev || !latest || info->is_system_exclusive) return 0;
+    if (!dev->can_read) {
+        init_reading_from_entry(e, info, latest);
+        if (octans_hid_open(info->path, 0, 1, dev) < 0 || !dev->can_read || dev->input_len != 33u) {
+            octans_hid_close(dev);
+            return 0;
+        }
+    }
+    int updated = 0;
+    uint8_t buf[33];
+    for (int i = 0; i < 32; ++i) {
+        int n = octans_hid_read_input(dev, buf, sizeof(buf), i ? 1u : 2200u);
+        if (n < 0) {
+            octans_hid_close(dev);
+            latest->valid = 0;
+            return 0;
+        }
+        if (!n) break;
+        /* 与主动路径共用解析器，保持新旧布局的既有优先级和 0x89 回显校验。 */
+        int parsed = octans_proto_is_incott_mouse(info)
+            ? octans_proto_parse_incott(buf, (size_t)n, latest)
+            : octans_proto_parse_aula_sc900(buf, (size_t)n, latest);
+        if (parsed) {
+            octans_incott_g24_estimate(info, latest);
+            updated = 1;
+        }
+    }
+    /* 没有新样本时保留数值，但必须标记为缓存，不能刷新真实样本时间。 */
+    latest->cached_reading = latest->valid && !updated;
+    latest->drop_when_missing = 1;
+    return latest->valid;
 }
 
 /* Synapse 4 DualLink uses a five-bit sequence (0..30) with a separate

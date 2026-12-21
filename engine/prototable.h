@@ -300,6 +300,11 @@ typedef struct proto_entry {
     uint8_t flags;
 } proto_entry_t;
 
+/* 仅监听设备主动上报；标记不代表其内部唤醒流程永远不会写入。 */
+static inline int octans_proto_entry_is_passive(const proto_entry_t *entry) {
+    return entry && (entry->tx == TX_LISTEN || (entry->flags & PROTO_F_PASSIVE_ONLY));
+}
+
 /* Compile-time protocol row encoder (obfuscates VID/PID/usage/report IDs in .rdata). */
 #define OCTANS_PROTO(brand, name, vid, pid, up, u, mi, kind, conn, fam, var, tx, rid, rlen, rhead, curve, flags) \
     { (brand), (name), \

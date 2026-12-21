@@ -256,6 +256,15 @@ static void LoadDeviceDisplays(const wchar_t *ini) {
     }
 }
 
+void RefreshBatteryQueryMode() {
+    wchar_t dir[MAX_PATH] = {}, ini[MAX_PATH] = {};
+    GetUiIniPath(dir, ini);
+    int mode = static_cast<int>(GetPrivateProfileIntW(L"General", L"BatteryQueryMode", 0, ini));
+    if (mode < OCTANS_BATTERY_QUERY_AUTO || mode > OCTANS_BATTERY_QUERY_ACTIVE_ONLY)
+        mode = OCTANS_BATTERY_QUERY_AUTO;
+    g_state.battery_query_mode = static_cast<octans_battery_query_mode_t>(mode);
+}
+
 static void LoadUiConfig() {
     wchar_t dir[MAX_PATH] = {};
     wchar_t ini[MAX_PATH] = {};
@@ -266,6 +275,7 @@ static void LoadUiConfig() {
     if (poll_interval_seconds < 15) poll_interval_seconds = 15;
     if (poll_interval_seconds > 300) poll_interval_seconds = 300;
     g_state.poll_interval_seconds = poll_interval_seconds;
+    RefreshBatteryQueryMode();
 
     int style_v = static_cast<int>(GetPrivateProfileIntW(L"UI", L"TrayStyle", 0, ini));
     if (style_v == 1) g_state.tray_style = TRAY_STYLE_NEBULA;
@@ -527,6 +537,7 @@ static void SaveUiConfig() {
     WritePrivateProfileStringW(L"UI", L"PanelPosY", buf, ini);
 
     WritePrivateProfileStringW(L"UI", L"AutoCheckUpdates", g_state.auto_check_updates ? L"1" : L"0", ini);
+    /* 电量模式只由 ActionSetBatteryQueryMode 写入，避免其他设置覆盖外部修改。 */
     _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.theme_mode));
     WritePrivateProfileStringW(L"UI", L"ThemeMode", buf, ini);
     _snwprintf(buf, 31, L"%d", static_cast<int>(g_state.display_mode));
@@ -1597,6 +1608,20 @@ void ActionSetPollIntervalSeconds(int seconds, const char *id) {
         if (custom && (demo || WritePrivateProfileStringW(L"DevicePoll", nullptr, nullptr, ini)))
             for (auto &entry : g_state.displays) entry.mask &= ~DISP_POLL;
     }
+    if (g_state.request_background_refresh) g_state.request_background_refresh(g_state.backend_ctx);
+}
+
+void ActionSetBatteryQueryMode(octans_battery_query_mode_t mode) {
+    if (mode < OCTANS_BATTERY_QUERY_AUTO || mode > OCTANS_BATTERY_QUERY_ACTIVE_ONLY) return;
+    RefreshBatteryQueryMode();
+    if (g_state.battery_query_mode == mode) return;
+    wchar_t dir[MAX_PATH] = {}, ini[MAX_PATH] = {}, value[8] = {};
+    GetUiIniPath(dir, ini);
+    if (dir[0]) CreateDirectoryW(dir, nullptr);
+    _snwprintf(value, ARRAYSIZE(value) - 1, L"%d", static_cast<int>(mode));
+    const bool demo = g_state.demo_hooks.on_action != nullptr;
+    if (!demo && !WritePrivateProfileStringW(L"General", L"BatteryQueryMode", value, ini)) return;
+    g_state.battery_query_mode = mode;
     if (g_state.request_background_refresh) g_state.request_background_refresh(g_state.backend_ctx);
 }
 

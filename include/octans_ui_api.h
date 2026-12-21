@@ -53,6 +53,13 @@ typedef enum octans_power_state {
     OCTANS_PWR_OFFLINE
 } octans_power_state_t;
 
+/** 电量读取模式：自动兼容、仅被动监听、仅主动查询。 */
+typedef enum octans_battery_query_mode {
+    OCTANS_BATTERY_QUERY_AUTO = 0,
+    OCTANS_BATTERY_QUERY_PASSIVE_ONLY = 1,
+    OCTANS_BATTERY_QUERY_ACTIVE_ONLY = 2
+} octans_battery_query_mode_t;
+
 #define OCTANS_SNAPSHOT_CAP 32
 
 /** A preview is temporary and never completes a scan. */

@@ -103,6 +103,7 @@ struct octans_engine {
     uint8_t dead_wired_fails[OCTANS_MAX_DEVICES];
     size_t iface_count;
     octans_merge_state_t merge;
+    int merge_retention_dirty;
     int quit_requested;
     wchar_t ini_path[MAX_PATH];
     wchar_t devices_ini_path[MAX_PATH];
@@ -393,6 +394,28 @@ uint32_t octans_normalize_poll_interval_ms(uint32_t poll_interval_ms) {
     return poll_interval_ms;
 }
 
+octans_battery_query_mode_t octans_normalize_battery_query_mode(int mode) {
+    if (mode < OCTANS_BATTERY_QUERY_AUTO || mode > OCTANS_BATTERY_QUERY_ACTIVE_ONLY)
+        return OCTANS_BATTERY_QUERY_AUTO;
+    return (octans_battery_query_mode_t)mode;
+}
+
+int octans_battery_query_mode_allows(octans_battery_query_mode_t mode, int is_passive) {
+    mode = octans_normalize_battery_query_mode((int)mode);
+    if (mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY) return is_passive != 0;
+    if (mode == OCTANS_BATTERY_QUERY_ACTIVE_ONLY) return is_passive == 0;
+    return 1;
+}
+
+/* Misiom 可能只有音频控制接口，也可能先通过 HID 回退出现。 */
+static int passive_connection_present(const octans_device_slot_t *slot, void *context) {
+    const octans_engine_t *eng = (const octans_engine_t *)context;
+    for (size_t bus = 0; bus < 2; ++bus)
+        if (!strncmp(slot->poll_group[bus], "misiom:", 7u))
+            return octans_misiom_group_present(slot->poll_group[bus], eng->ifaces, eng->iface_count);
+    return 0;
+}
+
 static uint32_t interval_for(const octans_engine_t *eng, const char *id);
 
 int octans_engine_set_poll_interval_ms(octans_engine_t *eng, uint32_t poll_interval_ms) {
@@ -407,6 +430,35 @@ int octans_engine_set_poll_interval_ms(octans_engine_t *eng, uint32_t poll_inter
     return OCTANS_OK;
 }
 
+int octans_engine_set_battery_query_mode(octans_engine_t *eng, octans_battery_query_mode_t mode) {
+    if (!eng) return OCTANS_ERR_INVALID_ARG;
+    mode = octans_normalize_battery_query_mode((int)mode);
+    if (eng->cfg.battery_query_mode == mode) return OCTANS_OK;
+    eng->cfg.battery_query_mode = mode;
+    eng->merge_retention_dirty = 1;
+    /* 模式切换只重置探测缓存与排程，不清空已合并的电量卡片。 */
+    octans_broad_cache_clear(&eng->broad_cache);
+    octans_engine_drop_listeners(eng);
+    octans_engine_stop_barracuda(eng);
+    if (mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY)
+        for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
+            eng->merge.slots[i].retain_when_idle = 0;
+            eng->merge.slots[i].prune_when_missing = 0;
+            eng->merge.slots[i].passive_mode = 0;
+        }
+    uint64_t now = GetTickCount64();
+    eng->discovery_due_ms = now + eng->cfg.poll_interval_ms;
+    for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
+        octans_device_slot_t *s = &eng->merge.slots[i];
+        if (s->in_use) s->poll_due_ms = now + interval_for(eng, s->view.id);
+    }
+    return OCTANS_OK;
+}
+
+octans_battery_query_mode_t octans_engine_get_battery_query_mode(const octans_engine_t *eng) {
+    return eng ? eng->cfg.battery_query_mode : OCTANS_BATTERY_QUERY_AUTO;
+}
+
 octans_engine_t *octans_engine_create(const octans_config_t *cfg) {
     octans_engine_t *eng = (octans_engine_t *)calloc(1, sizeof(octans_engine_t));
     if (!eng) return NULL;
@@ -414,6 +466,7 @@ octans_engine_t *octans_engine_create(const octans_config_t *cfg) {
         eng->cfg = *cfg;
     }
     eng->cfg.poll_interval_ms = octans_normalize_poll_interval_ms(eng->cfg.poll_interval_ms);
+    eng->cfg.battery_query_mode = octans_normalize_battery_query_mode((int)eng->cfg.battery_query_mode);
     if (eng->cfg.passive_listen_ms == 0) eng->cfg.passive_listen_ms = 250u;
     octans_merge_init(&eng->merge);
     init_ini_path(eng->ini_path, eng->devices_ini_path);
@@ -540,7 +593,9 @@ static int poll_sc900(octans_engine_t *eng, const proto_entry_t *entry,
             session->latest.drop_when_missing = 1;
         } else cached = 1;
         if (!session->latest.valid) return 0;
-    } else if (!octans_proto_poll_aula_sc900(entry, info, &session->dev, &session->latest)) {
+    } else if (!(eng->cfg.battery_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY
+                 ? octans_proto_poll_aula_sc900_passive(entry, info, &session->dev, &session->latest)
+                 : octans_proto_poll_aula_sc900(entry, info, &session->dev, &session->latest))) {
         return 0;
     }
     *out = session->latest;
@@ -691,7 +746,10 @@ static void register_barracuda(octans_engine_t *eng, const proto_entry_t *entry,
 
 /* The Barracuda mutex also excludes custom rules for this receiver while restoring mode. */
 static void close_barracuda_capture(octans_engine_t *eng) {
-    octans_proto_razer_race_close(&eng->barracuda_capture);
+    if (eng->cfg.battery_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY)
+        octans_proto_razer_race_abort(&eng->barracuda_capture);
+    else
+        octans_proto_razer_race_close(&eng->barracuda_capture);
     eng->barracuda_active = NULL;
     ReleaseMutex(eng->barracuda_mutex);
 }
@@ -712,6 +770,7 @@ static octans_barracuda_receiver_t *next_barracuda(const octans_engine_t *eng) {
 }
 
 uint32_t octans_engine_barracuda_wait(const octans_engine_t *eng, uint32_t normal_wait_ms) {
+    if (eng->cfg.battery_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY) return normal_wait_ms;
     const octans_barracuda_receiver_t *receiver = eng->barracuda_active;
     if (!receiver) receiver = next_barracuda(eng);
     if (!receiver) return normal_wait_ms;
@@ -724,6 +783,7 @@ uint32_t octans_engine_barracuda_wait(const octans_engine_t *eng, uint32_t norma
 }
 
 static void service_barracuda(octans_engine_t *eng, unsigned sample_limit) {
+    if (eng->cfg.battery_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY) return;
     const uint64_t now_ms = GetTickCount64();
     if (octans_hid_paused() || octans_engine_barracuda_wait(eng, UINT32_MAX) != 0u) return;
     octans_barracuda_receiver_t *receiver = eng->barracuda_active;
@@ -804,6 +864,8 @@ static void poll_user_rules_pass(octans_engine_t *eng,
         for (size_t u = 0; u < eng->user_rule_count && *rcount < 64; ++u) {
             if ((eng->user_rules[u].is_auto ? 1 : 0) != want_auto) continue;
             if (!octans_user_rule_matches_iface(&eng->user_rules[u], info)) continue;
+            if (!octans_battery_query_mode_allows(eng->cfg.battery_query_mode,
+                                                  octans_user_rule_is_passive(&eng->user_rules[u]))) continue;
             if (want_auto && !octans_broad_rule_allowed(&eng->user_rules[u], eng->ifaces,
                                                          eng->iface_count, i)) continue;
             const int is_barracuda = octans_proto_is_barracuda_dongle(info);
@@ -1257,7 +1319,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
                        info->interface_num, info->usage_page, info->usage);
             group_hit[i] = 1;
             /* A paired keyboard and mouse can have different polling intervals. */
-            if (query[i] && rcount < 64 && octans_razer_dual_receiver(info) &&
+            if (eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY &&
+                query[i] && rcount < 64 && octans_razer_dual_receiver(info) &&
                 !octans_merge_deferred(schedule, info->group_key, 1) &&
                 octans_razer_query_peer(info, &readings[rcount])) ++rcount;
             /* Keep passive input readers alive without issuing a request. */
@@ -1284,8 +1347,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
             group_hit[i] = 1;
             POLL_TRACE(info->group_key, "POLL MI=%d UP=%04X:%04X rainy75=%s", info->interface_num,
                        info->usage_page, info->usage, rainy == RAINY_QUERY ? "query" : "guard");
-            if (rainy == RAINY_QUERY && rcount < 64 &&
-                octans_proto_query_rainy75(info, &readings[rcount])) {
+            if (rainy == RAINY_QUERY && eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY &&
+                rcount < 64 && octans_proto_query_rainy75(info, &readings[rcount])) {
                 strcpy(readings[rcount++].poll_group, info->group_key);
             }
             continue;
@@ -1322,19 +1385,21 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
         h9_claimed |= group_hit[i];
         group_hit[i] = 1;
     }
-    if (h9_group && !h9_claimed && rcount < 64 && octans_h9_poll(&readings[rcount]))
+    if (eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY &&
+        h9_group && !h9_claimed && rcount < 64 && octans_h9_poll(&readings[rcount]))
         strcpy(readings[rcount++].poll_group, h9_group);
 
     if (scan_invalid(eng)) goto interrupted;
     if (previewing) preview_live(eng, readings, rcount, &shown);
     /* Misiom owns only the HID siblings of the same USB control device. */
-    if (rcount < 64)
+    if (eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY && rcount < 64)
         rcount += octans_misiom_poll_all(schedule, eng->ifaces, eng->iface_count, group_hit,
                                          readings + rcount, 64u - rcount);
 
     if (previewing) preview_live(eng, readings, rcount, &shown);
     /* Family 2: Logitech HID++ */
-    rcount += octans_hidpp_poll_all(schedule, query, eng->ifaces, eng->iface_count, readings + rcount, 64u - rcount);
+    if (eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY)
+        rcount += octans_hidpp_poll_all(schedule, query, eng->ifaces, eng->iface_count, readings + rcount, 64u - rcount);
 
     if (previewing) preview_live(eng, readings, rcount, &shown);
     /* Families 3..15: Data-driven protocol table */
@@ -1377,6 +1442,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
             int is_wild = (octans_dec16(g_protocols[p].pid, 2u) == 0xFFFFu);
             if (pass < 0 ? !is_sc900 : (is_sc900 || is_wild != pass)) continue;
             if (!octans_proto_matches_iface(&g_protocols[p], info)) continue;
+            if (!octans_battery_query_mode_allows(eng->cfg.battery_query_mode,
+                                                  octans_proto_entry_is_passive(&g_protocols[p]))) continue;
             octans_proto_reading_t r;
             attempted[i] = 1;
             int is_incott_wireless_feature = g_protocols[p].variant == VAR_INDEP_INCOTT_09 &&
@@ -1537,7 +1604,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
                     learned[i] = (uint16_t)(p + 1);
                 order[rcount] = (uint8_t)i;
                 readings[rcount++] = r;
-                if (dual_razer && rcount < 64 && !octans_merge_deferred(schedule, info->group_key, 1) &&
+                if (dual_razer && eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY &&
+                    rcount < 64 && !octans_merge_deferred(schedule, info->group_key, 1) &&
                     octans_razer_query_peer(info, &readings[rcount]))
                     order[rcount++] = (uint8_t)i;
                 /* A second remembered receiver can itself be slow or asleep. */
@@ -1681,7 +1749,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     /* Family 15.5: Apple AirPods / Beats through BLE proximity advertisements.
      * Shares the "bt:<mac>" identity with the Windows Bluetooth path below, so one card wins
      * on priority instead of showing the coarse system value twice. */
-    if (rcount < 64) {
+    if (rcount < 64 && eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_ACTIVE_ONLY) {
         rcount += octans_airpods_poll(readings + rcount, 64u - rcount, GetTickCount64());
     }
 
@@ -1763,7 +1831,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     if (rcount < 64 && !eng->incomplete) {
         size_t broad_n = octans_broad_scan_unknowns(
             eng->ifaces, eng->iface_count, group_hit, &eng->broad_cache,
-            &pending, eng->cfg.debug_log,
+            &pending, eng->cfg.battery_query_mode, eng->cfg.debug_log,
             readings + rcount, 64u - rcount);
         rcount += broad_n;
     }
@@ -1776,7 +1844,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
             if (!receiver->iface) {
                 if (eng->barracuda_active == receiver) close_barracuda_capture(eng);
                 memset(receiver, 0, sizeof(*receiver));
-            } else if (receiver->reading.valid && rcount < 64 &&
+            } else if (eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY &&
+                       receiver->reading.valid && rcount < 64 &&
                        now_ms - receiver->last_read_ms <= (uint64_t)interval_for(eng, receiver->reading.stable_id) + 7000u) {
                 readings[rcount++] = receiver->reading;
             }
@@ -1804,7 +1873,18 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     }
     for (size_t i = 0; i < eng->iface_count; ++i)
         if (quiet[i]) octans_merge_hold_keyboard(&eng->merge, eng->ifaces[i].group_key);
-    octans_merge_apply(&eng->merge, readings, rcount, now_ms);
+    if (eng->cfg.battery_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY) {
+        octans_merge_apply_passive(&eng->merge, readings, rcount, now_ms);
+        if (!eng->incomplete && (enumerate || eng->merge_retention_dirty)) {
+            /* 先合并本轮新发现的被动设备，再按完整枚举确认保留或拔除。 */
+            octans_merge_set_retain_when_idle_ex(&eng->merge, eng->ifaces, eng->iface_count,
+                                                passive_connection_present, eng);
+            octans_merge_prune_missing(&eng->merge, now_ms);
+            eng->merge_retention_dirty = 0;
+        }
+    } else {
+        octans_merge_apply(&eng->merge, readings, rcount, now_ms);
+    }
     for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
         octans_device_slot_t *s = &eng->merge.slots[i];
 #ifdef OCTANS_DIAG_OBSERVER
@@ -1881,7 +1961,8 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
         if (eng->history.dirty && (changed || enumerate) &&
             octans_history_save(&eng->history, eng->ini_path)) eng->history.dirty = 0;
     }
-    if (!eng->cfg.ui_notify && eng->barracuda_receivers) read_barracuda_headless(eng);
+    if (!eng->cfg.ui_notify && eng->barracuda_receivers &&
+        eng->cfg.battery_query_mode != OCTANS_BATTERY_QUERY_PASSIVE_ONLY) read_barracuda_headless(eng);
     return OCTANS_OK;
 
 interrupted:

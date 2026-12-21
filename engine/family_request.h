@@ -83,6 +83,8 @@ typedef struct octans_razer_race_capture {
 int octans_proto_razer_race_open(octans_razer_race_capture_t *capture, const octans_hid_info_t *info);
 uint32_t octans_proto_razer_race_step(octans_razer_race_capture_t *capture, unsigned sample_limit);
 void octans_proto_razer_race_close(octans_razer_race_capture_t *capture);
+/** 仅关闭句柄，不发送恢复 Output；用于切换到仅被动监听等禁止写入的场景。 */
+void octans_proto_razer_race_abort(octans_razer_race_capture_t *capture);
 
 void octans_proto_razer_race_reading(const proto_entry_t *entry, const octans_hid_info_t *info,
                                     octans_proto_reading_t *out);
@@ -293,6 +295,11 @@ int octans_proto_parse_aula_x5_ultra(const uint8_t *buf, size_t len, uint8_t cmd
 int octans_proto_parse_aula_sc900(const uint8_t *buf, size_t len, octans_proto_reading_t *out);
 int octans_proto_poll_aula_sc900(const proto_entry_t *e, const octans_hid_info_t *info,
                                  octans_hid_dev_t *dev, octans_proto_reading_t *latest);
+/* 严格零写入监听：不执行有线唤醒或 Feature 状态确认。 */
+int octans_proto_poll_aula_sc900_passive(const proto_entry_t *e,
+                                         const octans_hid_info_t *info,
+                                         octans_hid_dev_t *dev,
+                                         octans_proto_reading_t *latest);
 size_t octans_proto_rawm_append_chunk(const uint8_t *frame, size_t len, int wireless_ch,
                                       uint8_t *accum, size_t accum_len, size_t accum_cap);
 int octans_proto_parse_rawm_json(const uint8_t *stream, size_t len, octans_proto_reading_t *out);

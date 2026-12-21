@@ -31,6 +31,8 @@ static octans_hid_info_t devices[] = {
 static int mouse, first, second, cached, paused, partial, topology_changed, enumerations;
 static size_t present = ARRAYSIZE(devices);
 static int g435_level;
+static octans_battery_query_mode_t last_query_mode = OCTANS_BATTERY_QUERY_AUTO;
+static size_t query_mode_dispatches;
 static octans_engine_t *invalidate;
 static char keyboard_id[64];
 static char events[64];
@@ -60,7 +62,10 @@ size_t __wrap_octans_hid_enumerate_checked(octans_hid_info_t *out, size_t cap, i
 /* Exercise the actual request loops for #208 and #180. Only their
  * transports are mocked. A scan must not touch the host's real HID bus. */
 static int qy_level, qy_queries;
-static int replay, opens, closes, identities, heartbeats, queues, packets, command;
+static int replay, opens, closes, identities, heartbeats, queues, packets, command, feature_writes, output_writes;
+static int passive_push, passive_level, passive_dpi, passive_error, airpods_calls, misiom_calls;
+static int seed_broad_cache, mock_drop_when_missing;
+static size_t last_broad_cache_count;
 enum { K98_PRO, OTHER_MODEL, BAD_SUM, BAD_LENGTH, NO_REPLY };
 static int scenario;
 enum { ROSE_INTR_OK, ROSE_CONTROL_OK, ROSE_BOTH_FAIL, ROSE_SILENT };
@@ -90,6 +95,16 @@ static uint8_t rose_query[64];
 int __wrap_octans_hid_open(const wchar_t *path, int wr, int rd, octans_hid_dev_t *dev) {
     memset(dev, 0, sizeof(*dev));
     if (!replay || (!wr && !rd)) return -1; /* No standard battery feature in this fixture. */
+    if (!wr) {
+        /* SC900/INCOTT 由被动 runner 直接打开；Puck、VT7S 等上游夹具保持原路径。 */
+        CHECK(!rd || command == 0x09 || !wcscmp(path, L"puck") || !wcscmp(path, L"vt7s"));
+        size_t i = 0;
+        while (i < present && wcscmp(path, devices[i].path)) ++i;
+        if (i == present) { CHECK(0); return -1; }
+        ++opens;
+        *dev = (octans_hid_dev_t){.can_read=1, .input_len=devices[i].input_len};
+        return 0;
+    }
     size_t i = 0;
     while (i < present && wcscmp(path, devices[i].path)) ++i;
     if (i == present) { CHECK(0); return -1; }
@@ -114,23 +129,41 @@ void __wrap_octans_hid_close(octans_hid_dev_t *dev) {
     if (dev->can_read) ++closes;
     memset(dev, 0, sizeof(*dev));
 }
+int __wrap_octans_hid_set_feature(octans_hid_dev_t *dev, const uint8_t *b, size_t len) {
+    ++feature_writes;
+    CHECK(dev->can_write && b && len == dev->feature_len);
+    return 0;
+}
 void __wrap_octans_hid_drain(octans_hid_dev_t *dev, int count) { (void)dev; (void)count; }
 
 int __wrap_octans_hid_write_output_intr(octans_hid_dev_t *dev, const uint8_t *b, size_t len) {
     CHECK(dev->output_len == 20 && len == 20 && b[0] == 0x13 && b[1] == 0x4A);
     command = b[1];
+    ++output_writes;
+    return 0;
+}
+int __wrap_octans_hid_write_output(octans_hid_dev_t *dev, const uint8_t *b, size_t len) {
+    CHECK(dev->can_write && b && len);
+    ++output_writes;
     return 0;
 }
 int __wrap_octans_hid_write_output_intr_timed(octans_hid_dev_t *dev, const uint8_t *b, size_t len, uint32_t ms) {
     if (dev->output_len == 64) {
-        CHECK(len == 64 && ms == 100 && b[0] == 0xFF && b[2] == 2 && b[3] == 0xFA && b[4] == 12);
-        memcpy(rose_query, b, 64);
-        ++rose_writes;
-        return scenario == ROSE_CONTROL_OK || scenario == ROSE_BOTH_FAIL ? -1 : 0;
+        if (len == 64u && b && b[0] == 0xFFu) {
+            CHECK(ms == 100 && b[2] == 2 && b[3] == 0xFA && b[4] == 12);
+            memcpy(rose_query, b, 64);
+            ++rose_writes;
+            return scenario == ROSE_CONTROL_OK || scenario == ROSE_BOTH_FAIL ? -1 : 0;
+        }
+        CHECK(len == 64 && b && b[0] == 1u && ms && ms <= 100);
+        ++output_writes;
+        packets = 0;
+        return 0;
     }
     const uint8_t expected[20] = {0x13, 5, 1, 0, 6, [19]=0x1F};
     CHECK(dev->output_len == 20 && len == 20 && !memcmp(expected, b, len) && ms && ms <= 100);
     ++identities;
+    ++output_writes;
     packets = 0;
     command = b[1];
     return 0;
@@ -145,6 +178,7 @@ int __wrap_octans_hid_write_output_intr_only(octans_hid_dev_t *dev, const uint8_
     CHECK(dev->output_len == 32 && len == 32 && !memcmp(expected, b, len));
     CHECK(queues == heartbeats + 1);
     ++heartbeats;
+    ++output_writes;
     packets = 0;
     command = b[1];
     return 0;
@@ -168,7 +202,14 @@ int __wrap_octans_hid_read_input(octans_hid_dev_t *dev, uint8_t *b, size_t cap, 
         memcpy(b, frame, sizeof(frame));
         return 19;
     }
-    if (cap < dev->input_len || !ms || ms > 500) return -1;
+    if (cap < dev->input_len || !ms || ms > (command == 0x09 ? 2200u : 500u)) return -1;
+    if (command == 0x09) {
+        if (passive_error) return -1;
+        if (!passive_push || ++packets > 1) return 0;
+        uint8_t push[33] = {0x09u, (uint8_t)passive_level, (uint8_t)passive_dpi};
+        memcpy(b, push, sizeof(push));
+        return 33;
+    }
     if (dev->input_len == 64) {
         if (!rose_writes) return 0;
         ++rose_reads;
@@ -228,15 +269,20 @@ int __wrap_octans_proto_query_iface_ex(const proto_entry_t *p, const octans_hid_
     out->battery_percent = (int8_t)percent;
     out->power_state = OCTANS_PWR_DISCHARGING;
     out->cached_reading = cached;
+    out->drop_when_missing = mock_drop_when_missing;
     return 1;
 }
 
 size_t __wrap_octans_misiom_poll_all(const octans_merge_state_t *s, const octans_hid_info_t *h,
                                      size_t count, int *hit, octans_proto_reading_t *r, size_t n) {
-    (void)s; (void)h; (void)count; (void)hit; (void)r; (void)n; return 0;
+    (void)s; (void)h; (void)count; (void)hit; (void)r; (void)n;
+    ++misiom_calls;
+    return 0;
 }
 size_t __wrap_octans_airpods_poll(octans_proto_reading_t *r, size_t n, uint64_t now) {
-    (void)r; (void)n; (void)now; return 0;
+    (void)r; (void)n; (void)now;
+    ++airpods_calls;
+    return 0;
 }
 size_t __wrap_octans_xinput_enumerate_except(octans_xinput_battery_t *r, size_t n, unsigned skip) {
     (void)r; (void)n; (void)skip; return 0;
@@ -254,9 +300,17 @@ size_t __wrap_octans_bt_enumerate(octans_bt_battery_t *out, size_t n) {
     return 0;
 }
 size_t __wrap_octans_broad_scan_unknowns(const octans_hid_info_t *h, size_t n, int *hit,
-                                        octans_broad_cache_t *cache, octans_broad_pending_t *path, int debug,
+                                        octans_broad_cache_t *cache, octans_broad_pending_t *path,
+                                        octans_battery_query_mode_t query_mode, int debug,
                                         octans_proto_reading_t *out, size_t cap) {
-    (void)h; (void)n; (void)hit; (void)cache; (void)path; (void)debug; (void)out; (void)cap;
+    (void)n; (void)path; (void)debug;
+    if (seed_broad_cache && query_mode == OCTANS_BATTERY_QUERY_AUTO) {
+        cache->count = 1u;
+        seed_broad_cache = 0;
+    }
+    last_broad_cache_count = cache->count;
+    last_query_mode = query_mode;
+    ++query_mode_dispatches;
     if (qy_level && n == 3 && !hit[0] && cap) {
         ++qy_queries;
         if (qy_level < 0) return 0;
@@ -697,6 +751,234 @@ static void test_a7_dock(void) {
     octans_engine_destroy(eng);
 }
 
+static void test_battery_query_modes(void) {
+    octans_config_t cfg = {.ui_notify=receive};
+    airpods_calls = misiom_calls = 0;
+    cfg.battery_query_mode = OCTANS_BATTERY_QUERY_PASSIVE_ONLY;
+    octans_engine_t *eng = octans_engine_create(&cfg);
+    mouse = first = -1;
+    second = 73;
+    present = 3;
+    used = 0;
+    CHECK(!octans_engine_poll_background(eng, 1));
+    /* 现有 FA09 与鼠标均为主动协议，仅被动模式不得调用它们。 */
+    CHECK(!strchr(events, 'A') && !strchr(events, 'B') && !strchr(events, 'M'));
+    CHECK(last_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY && final_count == 0);
+    octans_engine_destroy(eng);
+
+    cfg.battery_query_mode = OCTANS_BATTERY_QUERY_ACTIVE_ONLY;
+    int active_airpods = airpods_calls, active_misiom = misiom_calls;
+    eng = octans_engine_create(&cfg);
+    used = 0;
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(strchr(events, 'B') && last_query_mode == OCTANS_BATTERY_QUERY_ACTIVE_ONLY);
+    CHECK(final_count == 1 && airpods_calls == active_airpods && misiom_calls == active_misiom + 1);
+    octans_engine_destroy(eng);
+
+    cfg.battery_query_mode = OCTANS_BATTERY_QUERY_AUTO;
+    int auto_airpods = airpods_calls, auto_misiom = misiom_calls;
+    eng = octans_engine_create(&cfg);
+    mock_drop_when_missing = 1;
+    seed_broad_cache = 1;
+    used = 0;
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(strchr(events, 'B') && last_query_mode == OCTANS_BATTERY_QUERY_AUTO);
+    CHECK(final_count == 1 && airpods_calls == auto_airpods + 1 && misiom_calls == auto_misiom + 1);
+    CHECK(last_broad_cache_count == 1);
+    size_t dispatches = query_mode_dispatches;
+    CHECK(!octans_engine_set_battery_query_mode(eng, OCTANS_BATTERY_QUERY_PASSIVE_ONLY));
+    octans_device_view_t cached[2] = {0};
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1 && cached[0].battery_percent == 73);
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(query_mode_dispatches == dispatches + 1 && last_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY);
+    CHECK(last_broad_cache_count == 0);
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1 && cached[0].battery_percent == 73);
+    uint64_t updated = cached[0].updated_ms;
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1 && cached[0].battery_percent == 73);
+    CHECK(cached[0].updated_ms == updated);
+    /* 不完整枚举不得把暂时未列出的设备当成已拔除。 */
+    partial = 1;
+    present = 1;
+    topology_changed = 1;
+    CHECK(!octans_engine_discover(eng, 0));
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1);
+    partial = 0;
+    present = 0;
+    topology_changed = 1;
+    CHECK(!octans_engine_discover(eng, 0));
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 0);
+    present = 3;
+    CHECK(!octans_engine_set_battery_query_mode(eng, OCTANS_BATTERY_QUERY_ACTIVE_ONLY));
+    CHECK(!octans_engine_poll_background(eng, 1));
+    CHECK(octans_engine_get_devices(eng, cached, 2) == 1 && cached[0].battery_percent == 73);
+    mock_drop_when_missing = 0;
+    octans_engine_destroy(eng);
+}
+
+static void test_passive_zero_write(void) {
+    octans_hid_info_t saved = devices[0];
+    size_t saved_present = present;
+    int saved_command = command;
+    int saved_opens = opens, saved_closes = closes;
+    replay = 1;
+    present = 1;
+    command = 0x09;
+    feature_writes = output_writes = 0;
+    devices[0] = (octans_hid_info_t){.vid=0x093Au, .pid=0x522Cu, .usage_page=0xFF05u,
+        .usage=1, .interface_num=3, .input_len=33, .output_len=33, .feature_len=9,
+        .path=L"sc900", .group_key="sc900", .product=L"SC900PRO"};
+    const proto_entry_t *entry = NULL;
+    for (size_t i = 0; i < g_protocols_count; ++i) {
+        if (octans_proto_matches_iface(&g_protocols[i], &devices[0])) {
+            entry = &g_protocols[i];
+            break;
+        }
+    }
+    CHECK(entry && entry->variant == VAR_INDEP_AULA_SC900);
+    octans_hid_dev_t dev = {0};
+    octans_proto_reading_t latest;
+    octans_reading_init(&latest);
+    passive_push = 1;
+    passive_level = 73;
+    passive_dpi = 0x10;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &dev, &latest));
+    CHECK(latest.valid && latest.battery_percent == 73 && !latest.cached_reading);
+    CHECK(dev.can_read && !dev.can_write && !feature_writes && !output_writes);
+
+    /* 静默窗口保留数值，但必须明确标记为缓存。 */
+    passive_push = 0;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &dev, &latest));
+    CHECK(latest.valid && latest.battery_percent == 73 && latest.cached_reading);
+    CHECK(!feature_writes && !output_writes);
+    passive_push = 1;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &dev, &latest));
+    CHECK(latest.valid && latest.battery_percent == 73 && !latest.cached_reading);
+    CHECK(!feature_writes && !output_writes);
+    octans_hid_close(&dev);
+
+    /* 有线 INCOTT 同样不得执行 0x89 唤醒，G24 曲线仍应生效。 */
+    octans_hid_dev_t empty = {0};
+    octans_proto_reading_t first;
+    octans_reading_init(&first);
+    passive_push = 0;
+    packets = 0;
+    devices[0].pid = 0x622Cu;
+    devices[0].interface_num = -1;
+    wcscpy(devices[0].product, L"INCOTT G24");
+    CHECK(!octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &first));
+    CHECK(!feature_writes && !output_writes);
+    passive_push = 1;
+    passive_level = 45;
+    passive_dpi = 0x24;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &first));
+    CHECK(first.valid && first.is_estimated && first.battery_percent == 40 && !first.cached_reading);
+    CHECK(!feature_writes && !output_writes);
+
+    /* INCOTT 旧固件布局 [09,chg,batt,dpi,rate,0,0,0] 不能被误读为 0%。 */
+    wcscpy(devices[0].product, L"INCOTT G23 Pro");
+    passive_push = 1;
+    passive_level = 0;
+    passive_dpi = 0x50;
+    packets = 0;
+    octans_proto_reading_t legacy;
+    octans_reading_init(&legacy);
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &legacy));
+    CHECK(legacy.valid && legacy.battery_percent == 80 &&
+          legacy.power_state == OCTANS_PWR_DISCHARGING);
+    passive_level = 0x81;
+    passive_dpi = 0x24;
+    packets = 0;
+    octans_reading_init(&legacy);
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &legacy));
+    CHECK(legacy.valid && legacy.battery_percent == 1 &&
+          legacy.power_state == OCTANS_PWR_CHARGING);
+    passive_level = 0x89;
+    passive_dpi = 0x24;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &legacy));
+    CHECK(legacy.valid && legacy.battery_percent == 1 && legacy.cached_reading);
+    /* 新旧布局固有歧义帧必须沿用上游优先级，不能借模式切换改变语义。 */
+    passive_level = 1;
+    passive_dpi = 0x24;
+    packets = 0;
+    octans_reading_init(&legacy);
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &legacy));
+    CHECK(legacy.valid && legacy.battery_percent == 36 &&
+          legacy.power_state == OCTANS_PWR_CHARGING && !legacy.cached_reading);
+    /* 两种布局均无效时保留上一有效值，不能伪造新的电量样本。 */
+    passive_level = 0xFF;
+    passive_dpi = 0x24;
+    packets = 0;
+    CHECK(octans_proto_poll_aula_sc900_passive(entry, &devices[0], &empty, &legacy));
+    CHECK(legacy.valid && legacy.battery_percent == 36 && legacy.cached_reading);
+    CHECK(!feature_writes && !output_writes);
+    octans_hid_close(&empty);
+
+    /* 真实扫描循环：静默和瞬时读取失败都不得删除仍在线的 SC900。 */
+    devices[0].pid = 0x522Cu;
+    devices[0].interface_num = 3;
+    wcscpy(devices[0].product, L"SC900PRO");
+    octans_config_t passive_cfg = {.ui_notify=receive};
+    passive_cfg.battery_query_mode = OCTANS_BATTERY_QUERY_PASSIVE_ONLY;
+    octans_engine_t *passive_eng = octans_engine_create(&passive_cfg);
+    passive_push = 1;
+    passive_level = 73;
+    passive_dpi = 0x10;
+    passive_error = 0;
+    packets = 0;
+    used = 0;
+    CHECK(!octans_engine_poll_background(passive_eng, 1));
+    octans_device_view_t passive_view[2];
+    CHECK(octans_engine_get_devices(passive_eng, passive_view, 2) == 1);
+    CHECK(passive_view[0].battery_percent == 73);
+    uint64_t passive_updated = passive_view[0].updated_ms;
+    passive_push = 0;
+    packets = 0;
+    CHECK(!octans_engine_poll_background(passive_eng, 1));
+    CHECK(octans_engine_get_devices(passive_eng, passive_view, 2) == 1);
+    CHECK(passive_view[0].updated_ms == passive_updated && passive_view[0].cached_reading);
+    passive_error = 1;
+    CHECK(!octans_engine_poll_background(passive_eng, 1));
+    CHECK(octans_engine_get_devices(passive_eng, passive_view, 2) == 1);
+    CHECK(passive_view[0].battery_percent == 73 && passive_view[0].updated_ms == passive_updated);
+    passive_error = 0;
+    present = 0;
+    topology_changed = 1;
+    CHECK(!octans_engine_discover(passive_eng, 0));
+    CHECK(octans_engine_get_devices(passive_eng, passive_view, 2) == 0);
+    present = 1;
+    octans_engine_destroy(passive_eng);
+    passive_push = 0;
+
+    /* 仅被动中止不补发恢复 Output，普通关闭仍保留原有恢复行为。 */
+    for (uint8_t phase = 2u; phase <= 3u; ++phase) {
+        octans_razer_race_capture_t capture = {.phase=phase, .restored=0};
+        capture.dev.can_read = capture.dev.can_write = 1;
+        output_writes = 0;
+        octans_proto_razer_race_abort(&capture);
+        CHECK(!capture.dev.can_read && !capture.dev.can_write && !capture.restored);
+        CHECK(!output_writes);
+        capture = (octans_razer_race_capture_t){.phase=phase, .restored=0};
+        capture.dev.can_read = capture.dev.can_write = 1;
+        capture.dev.input_len = capture.dev.output_len = 64u;
+        output_writes = 0;
+        octans_proto_razer_race_close(&capture);
+        CHECK(output_writes == 1);
+    }
+    devices[0] = saved;
+    present = saved_present;
+    command = saved_command;
+    opens = saved_opens;
+    closes = saved_closes;
+    passive_push = passive_error = 0;
+    replay = 0;
+}
+
 static void test_g435(void) {
     CHECK(octans_proto_skip_generic(0x046D, 0x0ACB));
     CHECK(!octans_proto_skip_generic(0x046D, 0x0ADF));
@@ -975,6 +1257,8 @@ int main(void) {
     test_reconnect(ini);
     test_auto(dir);
     test_g435();
+    test_battery_query_modes();
+    test_passive_zero_write();
     test_a7_dock();
     test_receiver_io();
     test_qingyu_idle();

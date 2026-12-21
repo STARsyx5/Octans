@@ -204,7 +204,8 @@ static int run_discover(int debug_mode) {
     octans_broad_cache_t cache;
     octans_broad_cache_clear(&cache);
     octans_proto_reading_t hits[16];
-    size_t hit_n = octans_broad_scan_unknowns(ifaces, n, group_hit, &cache, NULL, debug_mode, hits, 16);
+    size_t hit_n = octans_broad_scan_unknowns(ifaces, n, group_hit, &cache, NULL,
+                                             OCTANS_BATTERY_QUERY_AUTO, debug_mode, hits, 16);
 
     if (hit_n > 0) {
         printf("Broad scan matched %zu unknown device(s):\n", hit_n);

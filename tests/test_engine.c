@@ -1684,6 +1684,143 @@ static void test_keyboard_activity_window(void) {
     ASSERT_TRUE(!octans_kbd_activity_quiet("rx", 6000));
 }
 
+static int passive_test_presence(const octans_device_slot_t *slot, void *context) {
+    (void)context;
+    return !strncmp(slot->poll_group[0], "misiom:", 7u);
+}
+
+static void test_passive_merge_lifecycle(void) {
+    octans_merge_state_t m;
+    octans_merge_init(&m);
+    octans_hid_info_t ifaces[2] = {
+        {.vid=0x04F3u, .pid=0x026Eu, .usage_page=0xFF02u, .group_key="mouse"},
+        {.vid=0x0B05u, .pid=0x1ACEu, .usage_page=0xFF00u, .group_key="omni"}
+    };
+    octans_proto_reading_t r;
+    octans_reading_init(&r);
+    r.valid = 1;
+    r.kind = OCTANS_DEV_MOUSE;
+    r.conn = OCTANS_CONN_DONGLE_24G;
+    r.power_state = OCTANS_PWR_DISCHARGING;
+    r.battery_percent = 71;
+    r.drop_when_missing = 1;
+    strcpy(r.poll_group, "mouse");
+    strcpy(r.stable_id, "dev:04f3:mouse");
+    octans_merge_apply_passive(&m, &r, 1u, 1000u);
+    octans_merge_set_retain_when_idle(&m, ifaces, 1u);
+    octans_merge_prune_missing(&m, 1000u);
+    ASSERT_TRUE(m.slots[0].in_use && m.slots[0].retain_when_idle && m.slots[0].passive_mode);
+    ASSERT_EQ_INT(71, m.slots[0].view.battery_percent);
+
+    /* 静默缓存不会清除保留标记；下一次瞬时读取失败也不能误删。 */
+    r.cached_reading = 1;
+    octans_merge_apply_passive(&m, &r, 1u, 2000u);
+    ASSERT_TRUE(m.slots[0].retain_when_idle && !m.slots[0].prune_when_missing);
+    octans_merge_apply_passive(&m, NULL, 0u, 3000u);
+    ASSERT_TRUE(m.slots[0].in_use);
+    ASSERT_EQ_INT(1000, (int)m.slots[0].view.updated_ms);
+    /* 尚未重新确认连接状态的临时空轮次也不能套用普通模式的五分钟休眠超时。 */
+    m.slots[0].retain_when_idle = 0;
+    octans_merge_prune_missing(&m, 301000u);
+    ASSERT_TRUE(m.slots[0].in_use);
+
+    /* 首次被动发现同样在完整枚举后获得保留标记。 */
+    octans_merge_init(&m);
+    r.cached_reading = 0;
+    octans_merge_apply_passive(&m, &r, 1u, 1000u);
+    octans_merge_set_retain_when_idle(&m, ifaces, 1u);
+    octans_merge_prune_missing(&m, 1000u);
+    ASSERT_TRUE(m.slots[0].retain_when_idle);
+    octans_merge_apply_passive(&m, NULL, 0u, 301000u);
+    ASSERT_TRUE(m.slots[0].in_use);
+    octans_merge_set_retain_when_idle(&m, ifaces, 0u);
+    octans_merge_prune_missing(&m, 302000u);
+    ASSERT_TRUE(!m.slots[0].in_use);
+
+    /* Misiom 合成群组依赖附加只读连接查询，不进入错误删除分支。 */
+    octans_merge_init(&m);
+    octans_reading_init(&r);
+    r.valid = 1;
+    r.kind = OCTANS_DEV_HEADSET;
+    r.conn = OCTANS_CONN_DONGLE_24G;
+    r.power_state = OCTANS_PWR_DISCHARGING;
+    r.battery_percent = 52;
+    r.drop_when_missing = 1;
+    strcpy(r.poll_group, "misiom:39a5:3d21:11111111");
+    strcpy(r.stable_id, r.poll_group);
+    octans_merge_apply_passive(&m, &r, 1u, 1000u);
+    ASSERT_EQ_INT(1, passive_test_presence(&m.slots[0], NULL));
+    octans_merge_set_retain_when_idle_ex(&m, ifaces, 0u, passive_test_presence, NULL);
+    octans_merge_prune_missing(&m, 1000u);
+    ASSERT_TRUE(m.slots[0].in_use && m.slots[0].retain_when_idle);
+
+    /* OMNI 两路键盘/鼠标共用群组，但只有枚举中匹配通道的一端仍在连接。 */
+    octans_merge_init(&m);
+    for (unsigned i = 0; i < 2u; ++i) {
+        octans_reading_init(&r);
+        r.valid = 1;
+        r.vid = 0x0B05u;
+        r.pid = 0x1ACEu;
+        r.kind = i ? OCTANS_DEV_KEYBOARD : OCTANS_DEV_MOUSE;
+        r.conn = OCTANS_CONN_DONGLE_24G;
+        r.power_state = OCTANS_PWR_DISCHARGING;
+        r.battery_percent = i ? 66 : 55;
+        r.drop_when_missing = 1;
+        strcpy(r.poll_group, "omni");
+        r.poll_channel = i ? 0xFF00u : 0xFF01u;
+        snprintf(r.stable_id, sizeof(r.stable_id), "0b05:omni:%s", i ? "kb" : "ms");
+        octans_merge_apply_passive(&m, &r, 1u, 1000u + i);
+    }
+    octans_merge_set_retain_when_idle(&m, ifaces + 1, 1u);
+    octans_merge_prune_missing(&m, 2000u);
+    octans_device_view_t views[2];
+    ASSERT_EQ_INT(1u, octans_merge_export(&m, views, 2u));
+    ASSERT_EQ_INT(OCTANS_DEV_KEYBOARD, views[0].kind);
+}
+
+static void test_battery_query_mode(void) {
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_AUTO,
+                  octans_normalize_battery_query_mode(-1));
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_AUTO,
+                  octans_normalize_battery_query_mode(99));
+    ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_AUTO, 0));
+    ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_AUTO, 1));
+    ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_PASSIVE_ONLY, 1));
+    ASSERT_TRUE(!octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_PASSIVE_ONLY, 0));
+    ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_ACTIVE_ONLY, 0));
+    ASSERT_TRUE(!octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_ACTIVE_ONLY, 1));
+
+    octans_config_t cfg = {0};
+    cfg.battery_query_mode = OCTANS_BATTERY_QUERY_PASSIVE_ONLY;
+    octans_engine_t *eng = octans_engine_create(&cfg);
+    ASSERT_TRUE(eng != NULL);
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_PASSIVE_ONLY,
+                  octans_engine_get_battery_query_mode(eng));
+    ASSERT_EQ_INT(OCTANS_ERR_INVALID_ARG, octans_engine_set_battery_query_mode(NULL, 0));
+    ASSERT_EQ_INT(OCTANS_OK, octans_engine_set_battery_query_mode(
+                  eng, OCTANS_BATTERY_QUERY_ACTIVE_ONLY));
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_ACTIVE_ONLY,
+                  octans_engine_get_battery_query_mode(eng));
+    octans_engine_destroy(eng);
+
+    octans_user_rule_t rule = {0};
+    rule.template_variant = VAR_RAPOO_MOUSE_R7;
+    ASSERT_TRUE(octans_user_rule_is_passive(&rule));
+    rule.template_variant = VAR_ATK_54L15_64B;
+    ASSERT_TRUE(!octans_user_rule_is_passive(&rule));
+    rule.template_variant = VAR_NONE;
+    rule.tx = TX_LISTEN;
+    ASSERT_TRUE(octans_user_rule_is_passive(&rule));
+    ASSERT_TRUE(!octans_user_rule_is_passive(NULL));
+
+    octans_config_t defaults = {0};
+    defaults.battery_query_mode = (octans_battery_query_mode_t)99;
+    eng = octans_engine_create(&defaults);
+    ASSERT_TRUE(eng != NULL);
+    ASSERT_EQ_INT(OCTANS_BATTERY_QUERY_AUTO, octans_engine_get_battery_query_mode(eng));
+    octans_engine_destroy(eng);
+}
+
 static void test_poll_interval_config(void) {
     ASSERT_EQ_INT((int)OCTANS_MIN_POLL_INTERVAL_MS, (int)octans_normalize_poll_interval_ms(0u));
     ASSERT_EQ_INT((int)OCTANS_MIN_POLL_INTERVAL_MS, (int)octans_normalize_poll_interval_ms(1000u));
@@ -14734,6 +14871,8 @@ int main(void) {
     test_monka_mk6075pro_24g();
     test_eweadn_smart875();
     test_poll_interval_config();
+    test_battery_query_mode();
+    test_passive_merge_lifecycle();
     test_independent_polling();
     test_write_wake_receiver_quiet();
     test_keyboard_activity_window();
