@@ -400,11 +400,16 @@ octans_battery_query_mode_t octans_normalize_battery_query_mode(int mode) {
     return (octans_battery_query_mode_t)mode;
 }
 
-int octans_battery_query_mode_allows(octans_battery_query_mode_t mode, int is_passive) {
+int octans_battery_query_mode_allows_io(octans_battery_query_mode_t mode,
+                                        int is_passive, int is_read_only) {
     mode = octans_normalize_battery_query_mode((int)mode);
-    if (mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY) return is_passive != 0;
+    if (mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY) return is_passive != 0 || is_read_only != 0;
     if (mode == OCTANS_BATTERY_QUERY_ACTIVE_ONLY) return is_passive == 0;
     return 1;
+}
+
+int octans_battery_query_mode_allows(octans_battery_query_mode_t mode, int is_passive) {
+    return octans_battery_query_mode_allows_io(mode, is_passive, is_passive);
 }
 
 /* Misiom 可能只有音频控制接口，也可能先通过 HID 回退出现。 */
@@ -864,8 +869,9 @@ static void poll_user_rules_pass(octans_engine_t *eng,
         for (size_t u = 0; u < eng->user_rule_count && *rcount < 64; ++u) {
             if ((eng->user_rules[u].is_auto ? 1 : 0) != want_auto) continue;
             if (!octans_user_rule_matches_iface(&eng->user_rules[u], info)) continue;
-            if (!octans_battery_query_mode_allows(eng->cfg.battery_query_mode,
-                                                  octans_user_rule_is_passive(&eng->user_rules[u]))) continue;
+            if (!octans_battery_query_mode_allows_io(eng->cfg.battery_query_mode,
+                    octans_user_rule_is_passive(&eng->user_rules[u]),
+                    octans_user_rule_is_read_only(&eng->user_rules[u]))) continue;
             if (want_auto && !octans_broad_rule_allowed(&eng->user_rules[u], eng->ifaces,
                                                          eng->iface_count, i)) continue;
             const int is_barracuda = octans_proto_is_barracuda_dongle(info);
@@ -1442,8 +1448,9 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
             int is_wild = (octans_dec16(g_protocols[p].pid, 2u) == 0xFFFFu);
             if (pass < 0 ? !is_sc900 : (is_sc900 || is_wild != pass)) continue;
             if (!octans_proto_matches_iface(&g_protocols[p], info)) continue;
-            if (!octans_battery_query_mode_allows(eng->cfg.battery_query_mode,
-                                                  octans_proto_entry_is_passive(&g_protocols[p]))) continue;
+            if (!octans_battery_query_mode_allows_io(eng->cfg.battery_query_mode,
+                    octans_proto_entry_is_passive(&g_protocols[p]),
+                    octans_proto_entry_is_read_only(&g_protocols[p]))) continue;
             octans_proto_reading_t r;
             attempted[i] = 1;
             int is_incott_wireless_feature = g_protocols[p].variant == VAR_INDEP_INCOTT_09 &&

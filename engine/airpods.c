@@ -587,6 +587,8 @@ size_t octans_airpods_poll(octans_proto_reading_t *out, size_t max_count, uint64
         } else {
             snprintf(r->stable_id, sizeof(r->stable_id), "apple:%04x", (unsigned)u->pid);
         }
+        /* BLE 广告没有 HID poll_group；记录来源供合并层识别 Apple 设备。 */
+        snprintf(r->poll_group, sizeof(r->poll_group), "apple:%04x", (unsigned)u->pid);
         snprintf(r->source_tag, sizeof(r->source_tag), "apple_ble");
     }
     return produced;

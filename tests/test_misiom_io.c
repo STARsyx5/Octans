@@ -234,7 +234,7 @@ int main(void) {
     single = 0;
     reverse = 0;
     h[0] = (octans_hid_info_t){.vid=0x39A5,.pid=0x3D21,.group_key="aries@11111111",.path=L"aaaa-hid",.feature_len=32,.num_feature_value_caps=1};
-    h[1] = (octans_hid_info_t){.vid=0x39A5,.pid=0x3D21,.group_key="aries@22222222",.path=L"bbbb-hid",.feature_len=32};
+    h[1] = (octans_hid_info_t){.vid=0x39A5,.pid=0x3D21,.group_key="aries@22222222",.path=L"bbbb-hid",.feature_len=32,.num_feature_value_caps=1};
     h[2] = (octans_hid_info_t){.vid=0x39A5,.pid=0x3D21,.group_key="aries@99999999",.path=L"other",.feature_len=32};
     int hit0[3] = {0};
     CHECK(octans_misiom_poll_all(NULL, h, 3, hit0, r, 3) == 2);
@@ -252,7 +252,7 @@ int main(void) {
     discovery_list_fail = 0;
     CHECK(queries + writes + features == before);
     single = 1;
-    CHECK(octans_misiom_group_present(r[1].poll_group, h, 3) == 0);
+    CHECK(octans_misiom_group_present(r[1].poll_group, h, 3) == 1);
     /* 音频接口尚未加载时，已存在的 HID 回退群组仍应确认在线。 */
     hid_only = 1;
     CHECK(octans_misiom_group_present(r[0].poll_group, h, 1) == 1);
@@ -268,6 +268,11 @@ int main(void) {
     h[0].usage_page = 0;
     CHECK(octans_misiom_group_present(r[0].poll_group, h, 1) == -1);
     h[0].open_error = 0;
+    /* 句柄打开成功但 HidD_GetPreparsedData / HidP_GetCaps 失败时，
+     * usage_page 与 feature_len 均为 0、open_error 也为 0，仍须保守保留。 */
+    h[0].usage_page = 0;
+    h[0].feature_len = 0;
+    CHECK(octans_misiom_group_present(r[0].poll_group, h, 1) == -1);
     CHECK(queries + writes + features == before);
     printf("Misiom I/O: %d checks passed\n", checks);
     return 0;

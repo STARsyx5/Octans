@@ -409,6 +409,7 @@ int octans_user_rule_matches_iface(const octans_user_rule_t *r,
     return 1;
 }
 
+/* 模板规则沿用对应协议的被动能力；自定义 listen 规则也视为被动。 */
 int octans_user_rule_is_passive(const octans_user_rule_t *r) {
     if (!r) return 0;
     if (r->template_variant != VAR_NONE) {
@@ -417,6 +418,18 @@ int octans_user_rule_is_passive(const octans_user_rule_t *r) {
             return octans_proto_entry_is_passive(&entry);
     }
     return r->tx == TX_LISTEN;
+}
+
+/* 无请求体的 Feature 规则只调用 GetFeature，属于零写入读取而非被动监听。 */
+int octans_user_rule_is_read_only(const octans_user_rule_t *r) {
+    if (!r) return 0;
+    if (r->template_variant != VAR_NONE) {
+        proto_entry_t entry;
+        if (find_template_entry(r->template_variant, &entry))
+            return octans_proto_entry_is_read_only(&entry);
+    }
+    return octans_user_rule_is_passive(r) ||
+           (r->tx == TX_FEATURE && r->req_hex_len == 0u);
 }
 
 int octans_user_rule_build_req(const octans_user_rule_t *r,

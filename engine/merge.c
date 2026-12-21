@@ -99,6 +99,14 @@ static int is_bt_id(const char *id) {
     return id && strncmp(id, "bt:", 3) == 0;
 }
 
+static int slot_is_apple_ble(const octans_device_slot_t *s) {
+    if (s->view.vid != 0x004Cu && s->view.pid != 0xEC86u) return 0;
+    if (!strncmp(s->view.id, "apple:", 6) || is_bt_id(s->view.id)) return 1;
+    for (size_t bus = 0; bus < 2; ++bus)
+        if (!strncmp(s->poll_group[bus], "apple:", 6)) return 1;
+    return !_wcsicmp(s->view.brand, L"Apple") || !_wcsicmp(s->view.brand, L"Beats");
+}
+
 /* Extract normalized alphanumeric tokens, stripping leading brand names and
  * trailing generic transport/category words so HID++ & Windows BT / wired paths
  * of the same physical peripheral unify cleanly without colliding distinct models. */
@@ -909,15 +917,16 @@ static void apply_readings(octans_merge_state_t *m,
 
     if (!complete_scan) return;
 
-    /* complete_scan=2 表示仅被动：厂商 HID 的断开只由完整枚举决定，
-     * 蓝牙与 XInput 仍按本轮系统快照移除。 */
+    /* complete_scan=2 表示仅被动：厂商 HID 的断开只由完整枚举决定。
+     * XInput 和普通蓝牙仍按本轮系统快照移除；Apple / Beats 的 BLE
+     * 广告可能整轮静默，不能把缺少广告直接当作设备断开。 */
     /* Prune slots that disappeared from all buses and exceeded retention window. */
     for (size_t i = 0; i < OCTANS_MAX_DEVICES; ++i) {
         if (!m->slots[i].in_use) continue;
         if (m->slots[i].poll_deferred) continue;
         if (!updated_this_tick[i]) {
-            if (complete_scan == 2 && (is_bt_id(m->slots[i].view.id) ||
-                strncmp(m->slots[i].view.id, "xinput:", 7u) == 0)) {
+            if (complete_scan == 2 && (strncmp(m->slots[i].view.id, "xinput:", 7u) == 0 ||
+                (is_bt_id(m->slots[i].view.id) && !slot_is_apple_ble(&m->slots[i])))) {
                 m->slots[i].in_use = 0;
                 continue;
             }
@@ -976,7 +985,14 @@ void octans_merge_set_retain_when_idle_ex(octans_merge_state_t *m,
             }
         }
         s->passive_mode = 1;
-        /* 蓝牙和 XInput 仍按各自实时连接状态更新；厂商 HID 无样本时保留缓存。 */
+        /* Apple / Beats 的 BLE 广告可能整轮静默；按 VID、品牌或 apple:
+         * 群组识别，不能依赖合并后的 ID 前缀。普通蓝牙仍按快照处理。 */
+        if (slot_is_apple_ble(s)) {
+            s->retain_when_idle = 1;
+            s->prune_when_missing = 0;
+            s->passive_mode = 1;
+            continue;
+        }
         if (is_bt_id(s->view.id) || strncmp(s->view.id, "xinput:", 7) == 0) {
             s->retain_when_idle = 0;
             s->prune_when_missing = 0;

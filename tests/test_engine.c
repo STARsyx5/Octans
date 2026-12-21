@@ -1776,6 +1776,66 @@ static void test_passive_merge_lifecycle(void) {
     octans_device_view_t views[2];
     ASSERT_EQ_INT(1u, octans_merge_export(&m, views, 2u));
     ASSERT_EQ_INT(OCTANS_DEV_KEYBOARD, views[0].kind);
+
+    /* 真实无 MAC Apple 读数带型号名称，合并键会是 dev:004c:<型号>；
+     * 仅被动确认必须按 VID / 品牌 / apple: 群组识别，不能依赖 ID 前缀。 */
+    octans_merge_init(&m);
+    octans_reading_init(&r);
+    r.valid = 1;
+    r.vid = 0x004Cu;
+    r.pid = 0x201Au;
+    r.kind = OCTANS_DEV_EARBUDS;
+    r.conn = OCTANS_CONN_BLUETOOTH;
+    r.power_state = OCTANS_PWR_DISCHARGING;
+    r.battery_percent = 64;
+    wcscpy(r.name, L"AirPods Pro");
+    wcscpy(r.brand, L"Apple");
+    strcpy(r.stable_id, "apple:201a");
+    strcpy(r.poll_group, "apple:201a");
+    octans_merge_apply_passive(&m, &r, 1u, 1000u);
+    ASSERT_TRUE(strncmp(m.slots[0].view.id, "dev:004c:", 9) == 0);
+    ASSERT_TRUE(!strcmp(m.slots[0].poll_group[0], "apple:201a"));
+    octans_merge_set_retain_when_idle(&m, NULL, 0u);
+    ASSERT_TRUE(m.slots[0].retain_when_idle && !m.slots[0].prune_when_missing);
+    octans_merge_apply_passive(&m, NULL, 0u, 301000u);
+    octans_merge_prune_missing(&m, 301000u);
+    ASSERT_TRUE(m.slots[0].in_use);
+    ASSERT_EQ_INT(1000, (int)m.slots[0].view.updated_ms);
+
+    /* 带 MAC 的 AirPods 仅某轮没有广告时，也不能被误判为蓝牙断开。 */
+    octans_merge_init(&m);
+    octans_reading_init(&r);
+    r.valid = 1;
+    r.vid = 0x004Cu;
+    r.pid = 0x201Au;
+    r.kind = OCTANS_DEV_EARBUDS;
+    r.conn = OCTANS_CONN_BLUETOOTH;
+    r.power_state = OCTANS_PWR_DISCHARGING;
+    r.battery_percent = 64;
+    strcpy(r.stable_id, "bt:001122334455");
+    octans_merge_apply_passive(&m, &r, 1u, 1000u);
+    octans_merge_set_retain_when_idle(&m, NULL, 0u);
+    octans_merge_prune_missing(&m, 301000u);
+    ASSERT_TRUE(m.slots[0].in_use);
+    ASSERT_EQ_INT(1000, (int)m.slots[0].view.updated_ms);
+
+    /* 普通蓝牙设备仍按本轮系统快照移除，不能因静默而永久保留。 */
+    octans_merge_init(&m);
+    octans_reading_init(&r);
+    r.valid = 1;
+    r.vid = 0x046Du;
+    r.pid = 0x0ACBu;
+    r.kind = OCTANS_DEV_HEADSET;
+    r.conn = OCTANS_CONN_BLUETOOTH;
+    r.power_state = OCTANS_PWR_DISCHARGING;
+    r.battery_percent = 60;
+    wcscpy(r.name, L"Bluetooth Headset");
+    strcpy(r.stable_id, "bt:aabbccddeeff");
+    octans_merge_apply_passive(&m, &r, 1u, 1000u);
+    octans_merge_apply_passive(&m, NULL, 0u, 2000u);
+    octans_merge_set_retain_when_idle(&m, NULL, 0u);
+    octans_merge_prune_missing(&m, 2000u);
+    ASSERT_TRUE(!m.slots[0].in_use);
 }
 
 static void test_battery_query_mode(void) {
@@ -1789,6 +1849,11 @@ static void test_battery_query_mode(void) {
     ASSERT_TRUE(!octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_PASSIVE_ONLY, 0));
     ASSERT_TRUE(octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_ACTIVE_ONLY, 0));
     ASSERT_TRUE(!octans_battery_query_mode_allows(OCTANS_BATTERY_QUERY_ACTIVE_ONLY, 1));
+    /* 零写入读取不是被动监听：仅主动模式也保留，仅被动模式同样放行。 */
+    ASSERT_TRUE(octans_battery_query_mode_allows_io(OCTANS_BATTERY_QUERY_PASSIVE_ONLY, 0, 1));
+    ASSERT_TRUE(octans_battery_query_mode_allows_io(OCTANS_BATTERY_QUERY_ACTIVE_ONLY, 0, 1));
+    ASSERT_TRUE(!octans_battery_query_mode_allows_io(OCTANS_BATTERY_QUERY_PASSIVE_ONLY, 0, 0));
+    ASSERT_TRUE(!octans_battery_query_mode_allows_io(OCTANS_BATTERY_QUERY_ACTIVE_ONLY, 1, 1));
 
     octans_config_t cfg = {0};
     cfg.battery_query_mode = OCTANS_BATTERY_QUERY_PASSIVE_ONLY;
@@ -1811,7 +1876,34 @@ static void test_battery_query_mode(void) {
     rule.template_variant = VAR_NONE;
     rule.tx = TX_LISTEN;
     ASSERT_TRUE(octans_user_rule_is_passive(&rule));
+    /* 无 req_hex 的自定义 Feature 规则仅调用 GetFeature，仍属于零写入读取。 */
+    rule.tx = TX_FEATURE;
+    ASSERT_TRUE(!octans_user_rule_is_passive(&rule));
+    ASSERT_TRUE(octans_user_rule_is_read_only(&rule));
+    rule.req_hex_len = 1u;
+    ASSERT_TRUE(!octans_user_rule_is_passive(&rule));
+    ASSERT_TRUE(!octans_user_rule_is_read_only(&rule));
     ASSERT_TRUE(!octans_user_rule_is_passive(NULL));
+
+    /* 明确只读的四个独立协议不能被仅被动模式跳过。 */
+    const octans_proto_variant_t read_only[] = {
+        VAR_INDEP_ELECOM_R3, VAR_INDEP_ZEBRONICS_F6,
+        VAR_INDEP_JBL_FEATURE, VAR_INDEP_EWEADN_YDX
+    };
+    for (size_t i = 0; i < sizeof(read_only) / sizeof(read_only[0]); ++i) {
+        proto_entry_t entry;
+        memset(&entry, 0, sizeof(entry));
+        entry.tx = TX_FEATURE;
+        entry.variant = (uint8_t)read_only[i];
+        ASSERT_TRUE(!octans_proto_entry_is_passive(&entry));
+        ASSERT_TRUE(octans_proto_entry_is_read_only(&entry));
+    }
+    proto_entry_t entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.tx = TX_FEATURE;
+    entry.variant = VAR_INDEP_DELUX_M800;
+    ASSERT_TRUE(!octans_proto_entry_is_passive(&entry));
+    ASSERT_TRUE(!octans_proto_entry_is_read_only(&entry));
 
     octans_config_t defaults = {0};
     defaults.battery_query_mode = (octans_battery_query_mode_t)99;

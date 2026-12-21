@@ -66,6 +66,9 @@ uint32_t octans_normalize_poll_interval_ms(uint32_t poll_interval_ms);
 int octans_engine_set_poll_interval_ms(octans_engine_t *eng, uint32_t poll_interval_ms);
 octans_battery_query_mode_t octans_normalize_battery_query_mode(int mode);
 int octans_battery_query_mode_allows(octans_battery_query_mode_t mode, int is_passive);
+/* 区分被动监听与零写入读取：仅主动模式只跳过前者。 */
+int octans_battery_query_mode_allows_io(octans_battery_query_mode_t mode,
+                                        int is_passive, int is_read_only);
 /* 工作线程调用：切换后清理未知探测缓存与旧会话，保留已有电量。 */
 int octans_engine_set_battery_query_mode(octans_engine_t *eng, octans_battery_query_mode_t mode);
 octans_battery_query_mode_t octans_engine_get_battery_query_mode(const octans_engine_t *eng);

@@ -468,7 +468,8 @@ int octans_misiom_group_present(const char *poll_group, const octans_hid_info_t 
     int hid_uncertain = 0;
     for (size_t k = 0; k < iface_count; ++k) {
         int collected = collect_hid_group(&ifaces[k], groups, &group_count, ARRAYSIZE(groups), 1);
-        if (!collected && ifaces[k].open_error && misiom_hid_matches_group(&ifaces[k], poll_group))
+        if (!collected && misiom_hid_matches_group(&ifaces[k], poll_group) &&
+            (ifaces[k].open_error || !ifaces[k].usage_page || !ifaces[k].feature_len))
             hid_uncertain = 1;
     }
     for (size_t i = 0; i < group_count; ++i) {

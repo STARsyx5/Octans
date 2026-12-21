@@ -331,8 +331,9 @@ size_t octans_broad_scan_unknowns(const octans_hid_info_t *ifaces,
         for (size_t c = 0; c < cand_n; ++c) {
             octans_user_rule_t capability = {0};
             capability.template_variant = cands[c];
-            if (!octans_battery_query_mode_allows(query_mode,
-                                                  octans_user_rule_is_passive(&capability))) continue;
+            if (!octans_battery_query_mode_allows_io(query_mode,
+                    octans_user_rule_is_passive(&capability),
+                    octans_user_rule_is_read_only(&capability))) continue;
             ++allowed_candidates;
             octans_user_rule_t probe_rule;
             memset(&probe_rule, 0, sizeof(probe_rule));

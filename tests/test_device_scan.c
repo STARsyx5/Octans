@@ -754,6 +754,9 @@ static void test_a7_dock(void) {
 static void test_battery_query_modes(void) {
     octans_config_t cfg = {.ui_notify=receive};
     airpods_calls = misiom_calls = 0;
+    /* 此夹具首项现为已验证零写入的 EWEADN YDX，仅被动模式应调用它；
+     * 真正主动的 FA09 与另一只鼠标仍不得触发。 */
+    mouse = -1;
     cfg.battery_query_mode = OCTANS_BATTERY_QUERY_PASSIVE_ONLY;
     octans_engine_t *eng = octans_engine_create(&cfg);
     mouse = first = -1;
@@ -761,9 +764,10 @@ static void test_battery_query_modes(void) {
     present = 3;
     used = 0;
     CHECK(!octans_engine_poll_background(eng, 1));
-    /* 现有 FA09 与鼠标均为主动协议，仅被动模式不得调用它们。 */
-    CHECK(!strchr(events, 'A') && !strchr(events, 'B') && !strchr(events, 'M'));
+    /* 仅被动模式调用只读 YDX，但不调用主动 FA09 / 其他主动查询。 */
+    CHECK(!strchr(events, 'A') && !strchr(events, 'B'));
     CHECK(last_query_mode == OCTANS_BATTERY_QUERY_PASSIVE_ONLY && final_count == 0);
+    CHECK(airpods_calls == 1 && misiom_calls == 0);
     octans_engine_destroy(eng);
 
     cfg.battery_query_mode = OCTANS_BATTERY_QUERY_ACTIVE_ONLY;
