@@ -2,6 +2,7 @@
  * a new engine; only the test profile survives between launches. */
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -9,6 +10,7 @@
 #include "../engine/device_history.h"
 #include "../engine/family_request.h"
 #include "../engine/broad_scan.h"
+#include "../engine/user_rules.h"
 #include "../engine/merge.h"
 #include "../engine/keyboard_activity.h"
 #include "../core/bluetooth.h"
@@ -28,6 +30,10 @@ static octans_hid_info_t devices[] = {
     {.vid=0x3554, .pid=0xFA09, .usage_page=0xFF04, .interface_num=1,
      .input_len=20, .output_len=20, .path=L"second", .group_key="keyboard"}
 };
+static int many_ifaces, many_calls, many_first_index, record_many_merge;
+static int many_indices[2];
+static char many_merge_order[2][64];
+static size_t many_merge_count;
 static int mouse, first, second, cached, paused, partial, topology_changed, enumerations;
 static size_t present = ARRAYSIZE(devices);
 static int g435_level;
@@ -43,6 +49,14 @@ static uint64_t merge_time;
 void __real_octans_merge_apply(octans_merge_state_t *, const octans_proto_reading_t *, size_t, uint64_t);
 void __wrap_octans_merge_apply(octans_merge_state_t *m, const octans_proto_reading_t *r,
                                size_t count, uint64_t now) {
+    if (record_many_merge) {
+        /* 直接观察恢复后的读数顺序，不让合并层按名称/ID 二次排序掩盖接口顺序回归。 */
+        many_merge_count = count;
+        for (size_t i = 0; i < count && i < ARRAYSIZE(many_merge_order); ++i) {
+            strncpy(many_merge_order[i], r[i].poll_group, sizeof(many_merge_order[i]) - 1);
+            many_merge_order[i][sizeof(many_merge_order[i]) - 1] = 0;
+        }
+    }
     __real_octans_merge_apply(m, r, count, merge_time ? merge_time : now);
 }
 
@@ -61,6 +75,15 @@ int __wrap_octans_hotplug_changed(octans_hotplug_snapshot_t *prev) {
 size_t __wrap_octans_hid_enumerate_checked(octans_hid_info_t *out, size_t cap, int *complete) {
     ++enumerations;
     *complete = !partial;
+    if (many_ifaces) {
+        octans_hid_info_t *many = (octans_hid_info_t *)out;
+        if (cap < 257u) return 0;
+        memset(out, 0, 257u * sizeof(*out));
+        /* 保留学习历史时的两个身份，只把第二个接收器移到索引 256。 */
+        many[0] = devices[0];
+        many[256] = devices[1];
+        return 257;
+    }
     if (cap < ARRAYSIZE(devices)) return 0;
     memcpy(out, devices, sizeof(devices));
     return present;
@@ -70,8 +93,10 @@ size_t __wrap_octans_hid_enumerate_checked(octans_hid_info_t *out, size_t cap, i
  * transports are mocked. A scan must not touch the host's real HID bus. */
 static int qy_level, qy_queries;
 static int replay, opens, closes, identities, heartbeats, queues, packets, command;
+static int fa09_writes, fa09_identity_reads;
 enum { K98_PRO, OTHER_MODEL, BAD_SUM, BAD_LENGTH, NO_REPLY };
-static int scenario;
+enum { FA09_ID_OK, FA09_ID_FAIL, FA09_ID_SHORT, FA09_ID_INVALID };
+static int scenario, fa09_identity;
 enum { ROSE_INTR_OK, ROSE_CONTROL_OK, ROSE_BOTH_FAIL, ROSE_SILENT };
 /* #245: real Puck MI02 frames. Only 43 reports contain the percentage. */
 static const uint8_t puck_data[][54] = {
@@ -101,15 +126,19 @@ static int cetra_mask, model_reads;
 
 int __wrap_octans_hid_open(const wchar_t *path, int wr, int rd, octans_hid_dev_t *dev) {
     memset(dev, 0, sizeof(*dev));
-    if (!replay || (!wr && !rd)) return -1; /* No standard battery feature in this fixture. */
+    int k98_feature = !wcscmp(path, L"hid#dev#one&0002#x");
+    if (!replay || (!wr && !rd && !k98_feature)) return -1; /* 仅身份页允许零访问元数据打开。 */
     size_t i = 0;
     while (i < present && wcscmp(path, devices[i].path)) ++i;
     if (i == present) { CHECK(0); return -1; }
-    if (!wcscmp(path, L"vt7s") || !wcscmp(path, L"puck") || !wcscmp(path, L"hid#dev#one&0001#x")) {
-        CHECK(!wr && rd);
+    int k98_control = !wcscmp(path, L"hid#dev#one&0001#x");
+    if (!wcscmp(path, L"vt7s") || !wcscmp(path, L"puck") || k98_control || k98_feature) {
+        CHECK(!wr && (rd || k98_feature));
         dev->can_read = 1;
+        dev->can_write = 0;
         dev->input_len = devices[i].input_len;
         dev->output_len = devices[i].output_len;
+        dev->feature_len = devices[i].feature_len;
         ++opens;
         return 0;
     }
@@ -129,7 +158,26 @@ void __wrap_octans_hid_close(octans_hid_dev_t *dev) {
 }
 void __wrap_octans_hid_drain(octans_hid_dev_t *dev, int count) { (void)dev; (void)count; }
 
+int __wrap_octans_hid_get_feature(octans_hid_dev_t *dev, uint8_t report_id,
+                                  uint8_t *buf, size_t len) {
+    (void)dev;
+    CHECK(report_id == 6 && len == 8);
+    ++fa09_identity_reads;
+    if (fa09_identity == FA09_ID_FAIL) return -1;
+    if (fa09_identity == FA09_ID_SHORT) return 7;
+    memset(buf, 0, len);
+    if (fa09_identity == FA09_ID_INVALID) {
+        const uint8_t unknown[8] = {6, 0, 2, 0, 0, 0, 0, 0};
+        memcpy(buf, unknown, sizeof(unknown));
+    } else {
+        const uint8_t k98[8] = {6, 0, 2, 0, 0xE9, 0, 0xD6, 0x54};
+        memcpy(buf, k98, sizeof(k98));
+    }
+    return (int)len;
+}
+
 int __wrap_octans_hid_write_output_intr(octans_hid_dev_t *dev, const uint8_t *b, size_t len) {
+    ++fa09_writes;
     if (devices[0].pid == 0x1CAC) {
         CHECK(len==64 && b[0]==0xCC && b[1]==0x12 && (b[2]==0x12 || b[2]==0x11));
         command=b[2];
@@ -151,6 +199,7 @@ int __wrap_octans_hid_write_output_intr(octans_hid_dev_t *dev, const uint8_t *b,
     return 0;
 }
 int __wrap_octans_hid_write_output_intr_timed(octans_hid_dev_t *dev, const uint8_t *b, size_t len, uint32_t ms) {
+    ++fa09_writes;
     if (dev->output_len == 64) {
         CHECK(len == 64 && ms == 100 && b[0] == 0xFF && b[2] == 2 && b[3] == 0xFA && b[4] == 12);
         memcpy(rose_query, b, 64);
@@ -170,6 +219,7 @@ int __wrap_octans_hid_set_output_timed(octans_hid_dev_t *dev, const uint8_t *b, 
     return scenario == ROSE_CONTROL_OK ? 0 : -1;
 }
 int __wrap_octans_hid_write_output_intr_only(octans_hid_dev_t *dev, const uint8_t *b, size_t len) {
+    ++fa09_writes;
     if (devices[0].pid == 0x11D9) {
         CHECK(len==17 && b[0]==8 && b[1]==0x10);
         command=b[1];
@@ -320,6 +370,17 @@ int __wrap_octans_proto_query_iface_ex(const proto_entry_t *p, const octans_hid_
     if (replay) return __real_octans_proto_query_iface_ex(p, h, all, n, timeout, debug, out);
     (void)n; (void)timeout; (void)debug;
     size_t i = (size_t)(h - all);
+    if (many_ifaces) {
+        if (!many_calls) many_first_index = (int)i;
+        if (many_calls < (int)ARRAYSIZE(many_indices)) many_indices[many_calls] = (int)i;
+        ++many_calls;
+        octans_proto_init_reading_from_entry(p, h, out);
+        out->valid = 1;
+        out->battery_percent = (int8_t)(i == 256u ? 43 : 41);
+        out->power_state = OCTANS_PWR_DISCHARGING;
+        out->cached_reading = cached;
+        return 1;
+    }
     record("MAB"[i]);
     int percent = i == 0 ? mouse : i == 1 ? first : second;
     if (percent == -1) return 0;
@@ -730,6 +791,25 @@ static void test_auto(const wchar_t *dir) {
     strcpy(h[1].group_key, "group2");
     wchar_t path[MAX_PATH];
     swprintf(path, MAX_PATH, L"%ls\\devices.ini", dir);
+    /* 大接口数量下，命中索引必须保留 16 位，不能截断到第 256 项。 */
+    CHECK(sizeof(((octans_broad_pending_t *)0)->hits[0].iface) == sizeof(uint16_t));
+    octans_hid_info_t *many = calloc(OCTANS_MAX_HID_IFACES, sizeof(*many));
+    CHECK(many != NULL);
+    if (!many) return;
+    for (size_t i = 0; i < OCTANS_MAX_HID_IFACES; ++i) {
+        many[i] = h[0];
+        many[i].interface_num = (int)i;
+    }
+    octans_broad_pending_t large = {.count = 1};
+    large.hits[0].iface = (uint16_t)(OCTANS_MAX_HID_IFACES - 1u);
+    large.hits[0].kind = OCTANS_DEV_MOUSE;
+    large.hits[0].variant = VAR_COMPX_A_OUTPUT;
+    CHECK(octans_broad_save(path, many, &large, 1));
+    octans_user_rule_t large_rule;
+    CHECK(octans_user_rules_load_file(path, &large_rule, 1) == 1);
+    CHECK(large_rule.interface_num == OCTANS_MAX_HID_IFACES - 1);
+    CHECK(DeleteFileW(path));
+    free(many);
     octans_user_rule_t rules[4];
     octans_broad_pending_t pending = {.count=2, .hits={
         {0, OCTANS_DEV_MOUSE, VAR_COMPX_A_OUTPUT}, {1, OCTANS_DEV_MOUSE, VAR_COMPX_A_OUTPUT}}};
@@ -1175,6 +1255,111 @@ static void test_gt98(void) {
     replay=0;
 }
 
+static void test_k98_identity_fallback(void) {
+    octans_hid_info_t saved[ARRAYSIZE(devices)];
+    memcpy(saved, devices, sizeof(devices));
+    memset(devices, 0, sizeof(devices));
+    devices[0] = (octans_hid_info_t){.vid=0x3554,.pid=0xFA09,.interface_num=1,
+        .usage_page=0xFF02,.usage=2,.input_len=20,.output_len=20,
+        .path=L"hid#dev#one&0001#x",.group_key="same",
+        .manufacturer=L"CX",.product=L"2.4G Wireless Receiver"};
+    devices[1] = devices[0];
+    wcscpy(devices[1].path, L"hid#dev#one&0002#x");
+    devices[1].usage_page = 0xFF04;
+    devices[1].feature_len = 8;
+    devices[1].input_len = devices[1].output_len = 0;
+    devices[2] = devices[0];
+    wcscpy(devices[2].manufacturer, L"OTHER");
+    wcscpy(devices[2].product, L"2.4G Wireless Receiver");
+    strcpy(devices[2].group_key, "other");
+    wcscpy(devices[2].path, L"hid#dev#two&0001#x");
+    present = 3;
+    replay = 1;
+    uint8_t policy[3];
+    /* 分类测试覆盖两个 USB 实例；实机扫描只回放受保护的第一个接收器。 */
+    present = 2;
+    for (fa09_identity = FA09_ID_OK; fa09_identity <= FA09_ID_INVALID; ++fa09_identity) {
+        fa09_identity_reads = fa09_writes = opens = closes = packets = 0;
+        octans_proto_classify_fa09(devices, 3, policy);
+        CHECK(fa09_identity_reads == 1 && opens == 1 && closes == 1);
+        CHECK(policy[0] == FA09_K98); /* 身份读取失败或未知时仍按受保护 CX 接收器处理。 */
+        CHECK(policy[1] == FA09_SKIP);
+        CHECK(policy[2] == FA09_DEFAULT); /* 另一个 USB 实例不能继承保护。 */
+        fa09_writes = packets = 0;
+        octans_engine_t *eng = octans_engine_create(NULL);
+        octans_device_view_t view;
+        CHECK(!octans_engine_poll_background(eng, 1));
+        CHECK(!octans_engine_poll_background(eng, 1));
+        CHECK(octans_engine_get_devices(eng, &view, 1) == 1);
+        CHECK(fa09_writes == 0 && view.battery_percent == 99 && view.kind == OCTANS_DEV_KEYBOARD);
+        octans_engine_destroy(eng);
+        CHECK(opens == closes);
+    }
+    /* 路径异常时不能打开控制接口做身份读取，直接按受保护 CX 接收器处理。 */
+    wcscpy(devices[0].path, L"invalid");
+    present = 3;
+    fa09_identity_reads = 0;
+    octans_proto_classify_fa09(devices, 3, policy);
+    CHECK(policy[0] == FA09_K98 && fa09_identity_reads == 0);
+    CHECK(policy[1] == FA09_SKIP); /* 异常路径也不能让兄弟接口绕过保护。 */
+    replay = 0;
+    memcpy(devices, saved, sizeof(devices));
+}
+
+static void test_large_reading_order(const wchar_t *ini) {
+    /* 固定高位接收器：优先阶段先查询索引 256，普通阶段再查询索引 0，最后恢复枚举顺序。 */
+    octans_hid_info_t saved[ARRAYSIZE(devices)];
+    memcpy(saved, devices, sizeof(devices));
+    memset(devices, 0, sizeof(devices));
+    devices[0] = (octans_hid_info_t){.vid=0x3554,.pid=0xF517,.interface_num=0,
+        .usage_page=0xFF02,.usage=2,.input_len=17,.output_len=17,
+        .path=L"hid#vid_3554&pid_f517&mi_00&col01#low",.group_key="low-index",
+        .product=L"Scyrox Wireless Mouse"};
+    devices[1] = devices[0];
+    wcscpy(devices[1].path, L"hid#vid_3554&pid_f517&mi_ff&col01#high");
+    strcpy(devices[1].group_key, "high-index");
+    devices[1].interface_num = 255;
+    present = 2;
+    many_ifaces = 0;
+    mouse = first = second = 43;
+    octans_config_t config = {.ui_notify=receive};
+    octans_engine_t *eng = octans_engine_create(&config);
+    CHECK(!octans_engine_poll(eng, 1));
+    octans_device_view_t initial[2];
+    CHECK(octans_engine_get_devices(eng, initial, 2) == 2);
+    /* 同型号会被合并层分配不同 ID；这里只把高索引卡作为首次导出的固定项。 */
+    CHECK(initial[0].battery_percent == 43 && initial[1].battery_percent == 43);
+    CHECK(!strcmp(initial[0].id, "3554:high-index"));
+    wchar_t pinned_key[64];
+    CHECK(MultiByteToWideChar(CP_UTF8, 0, initial[0].id, -1, pinned_key, 64));
+    CHECK(WritePrivateProfileStringW(L"UI", L"PinnedIds", pinned_key, ini));
+    octans_engine_destroy(eng);
+
+    many_ifaces = 1;
+    many_calls = 0;
+    many_indices[0] = many_indices[1] = -1;
+    many_merge_count = 0;
+    memset(many_merge_order, 0, sizeof(many_merge_order));
+    record_many_merge = 1;
+    used = 0;
+    eng = octans_engine_create(&config);
+    CHECK(!octans_engine_poll_background(eng, 1));
+    octans_device_view_t views[2];
+    CHECK(octans_engine_get_devices(eng, views, 2) == 2);
+    CHECK(many_calls == 2 && many_first_index == 256 &&
+          many_indices[0] == 256 && many_indices[1] == 0);
+    CHECK(many_merge_count == 2 && !strcmp(many_merge_order[0], "low-index") &&
+          !strcmp(many_merge_order[1], "high-index"));
+    /* 固定高卡排在首位；低位模拟查询返回 41%，高位返回 43%。 */
+    CHECK(views[0].battery_percent == 43 && views[1].battery_percent == 41);
+    CHECK(!strcmp(views[0].id, initial[0].id) && !strcmp(views[1].id, initial[1].id));
+    CHECK(DeleteFileW(ini));
+    octans_engine_destroy(eng);
+    many_ifaces = 0;
+    record_many_merge = 0;
+    memcpy(devices, saved, sizeof(devices));
+}
+
 static void test_rose_output(const wchar_t *ini) {
     /* #120, 38FF:0001. Same descriptor as the user's 68 s capture. */
     present = 1;
@@ -1355,6 +1540,7 @@ int main(void) {
     test_puck_activity();
     test_windows_battery();
     test_rose_output(ini);
+    test_large_reading_order(ini);
     check_delayed_status(0x1412,ini);
     check_delayed_status(0x146D,ini);
     check_delayed_status(0x14A5,ini);
@@ -1366,6 +1552,7 @@ int main(void) {
     test_shared_receivers();
     test_vendor_identity();
     test_gt98();
+    test_k98_identity_fallback();
     octans_hid_set_stop_event(NULL);
     CloseHandle(stop);
     DeleteFileW(ini);

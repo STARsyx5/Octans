@@ -420,7 +420,8 @@ int octans_bt_extract_mac(const wchar_t *inst_id, char out_mac[16]) {
 int octans_bt_mouse_property(const wchar_t *instance, const char *mac, int pct) {
     char found[16];
     return instance && mac && pct > 0 && pct <= 100 &&
-           !_wcsnicmp(instance,L"BTHENUM\\DEV_",12) &&
+           (!_wcsnicmp(instance,L"BTHENUM\\DEV_",12) ||
+            !_wcsnicmp(instance,L"BTHENUM\\{00001124-0000-1000-8000-00805F9B34FB}",46)) &&
            octans_bt_extract_mac(instance,found) && !strcmp(found,mac);
 }
 
@@ -558,6 +559,7 @@ typedef struct bt_pnp_group {
     int has_battery;
     int battery_val;
     DEVINST classic_mouse_node;
+    DEVINST classic_hid_node;
     int has_pnp_conn;
     int pnp_connected;
     int is_ble;
@@ -649,10 +651,16 @@ static void connection_sources(uint64_t addr, int ble, int ble_root, int classic
     *classic = classic_conn;
 }
 
+int octans_bt_evidence_live(const octans_bt_evidence_t *evidence) {
+    if (!evidence) return 0;
+    if (evidence->system_fallback && evidence->winrt != 1 && evidence->classic != 1) return 0;
+    return octans_bt_is_live_connected(evidence->winrt,evidence->classic,evidence->pnp,evidence->raw);
+}
+
 void octans_bt_verify_candidate(octans_bt_battery_t *item, octans_bt_evidence_t *e) {
     connection_sources(parse_mac_u64(item->mac),item->is_ble,e->ble_root,e->classic_root,
                        &item->class_of_device,&e->winrt,&e->classic);
-    item->is_connected = octans_bt_is_live_connected(e->winrt,e->classic,e->pnp,e->raw);
+    item->is_connected = octans_bt_evidence_live(e);
     item->battery_percent = item->is_connected && e->raw>=0 && e->raw<=100 ? (int8_t)e->raw : -1;
 }
 
@@ -771,6 +779,9 @@ size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_
 
             if (is_classic_root && g->mac[0] && !_wcsicmp(g->root_name,L"BT3.0 Mouse"))
                 g->classic_mouse_node = info.DevInst;
+            if (!_wcsnicmp(inst_id,L"BTHENUM\\{00001124-",18) &&
+                octans_bt_mouse_property(inst_id, g->mac, 1))
+                g->classic_hid_node = info.DevInst;
             if (got_bat) {
                 wchar_t bname[64];
                 read_devnode_name(hdev, &info, bname);
@@ -799,14 +810,23 @@ size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_
     for (size_t i = 0; i < gcount && count < max_count; ++i) {
         bt_pnp_group_t *g = &groups[i];
         if (target && strcmp(target, g->mac)) continue;
-        /* #251. Only fall back on the same classic mouse node, after all four
-         * passes. Preserve Bluetooth property priority and all connection checks. */
-        if (!g->has_battery && g->classic_mouse_node) {
-            int pct = octans_node_battery(g->classic_mouse_node);
-            if (pct > 0 && CM_Get_Device_IDW(g->classic_mouse_node,g->batt_inst_id,256,0) == CR_SUCCESS &&
-                octans_bt_mouse_property(g->batt_inst_id,g->mac,pct)) {
+        /* #251. 主属性缺失或无效时，依次尝试同一 MAC 的经典蓝牙根节点
+         * 与 HID 服务节点；回退读数必须由系统确认设备仍在线。 */
+        int system_fallback = 0;
+        if ((!g->has_battery || g->battery_val <= 0 || g->battery_val > 100) &&
+            (g->classic_mouse_node || g->classic_hid_node)) {
+            DEVINST nodes[] = {g->classic_mouse_node, g->classic_hid_node};
+            for (size_t index = 0; index < ARRAYSIZE(nodes); ++index) {
+                if (!nodes[index]) continue;
+                int pct = octans_node_battery(nodes[index]);
+                wchar_t instance[256];
+                if (pct <= 0 || CM_Get_Device_IDW(nodes[index], instance, 256, 0) != CR_SUCCESS ||
+                    !octans_bt_mouse_property(instance, g->mac, pct)) continue;
+                wcscpy(g->batt_inst_id, instance);
                 g->has_battery = 1;
                 g->battery_val = pct;
+                system_fallback = 1;
+                break;
             }
         }
         if (!evidence && (!g->has_battery || g->battery_val <= 0)) continue;
@@ -818,7 +838,10 @@ size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_
         uint64_t addr = evidence && !target ? 0 : parse_mac_u64(g->mac);
         connection_sources(addr,g->is_ble,g->is_ble_root,g->is_classic_root,&g->class_of_device,
                            &winrt_conn,&classic_conn);
-        int live = octans_bt_is_live_connected(winrt_conn, classic_conn, pnp_conn, g->battery_val);
+        octans_bt_evidence_t status = {winrt_conn, classic_conn, pnp_conn,
+            g->has_battery ? g->battery_val : -1, g->container,
+            g->is_ble_root, g->is_classic_root, system_fallback};
+        int live = octans_bt_evidence_live(&status);
         if (!live && !evidence) continue;
 
         const wchar_t *display_name = g->root_name[0]
@@ -844,9 +867,7 @@ size_t octans_bt_diagnose(octans_bt_battery_t *out, size_t max_count, octans_bt_
         item.battery_percent = (int8_t)(g->battery_val <= 100 ? g->battery_val : 100);
 
         if (evidence) {
-            evidence[count] = (octans_bt_evidence_t){winrt_conn, classic_conn, pnp_conn,
-                                                    g->has_battery ? g->battery_val : -1, g->container,
-                                                    g->is_ble_root,g->is_classic_root};
+            evidence[count] = status;
             if (!live) item.battery_percent = -1;
         }
         out[count++] = item;

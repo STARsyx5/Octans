@@ -1056,12 +1056,12 @@ static void resolve_preferences(octans_engine_t *eng) {
 
 /* Preserve the original merge order (including two receivers of the same
  * model) even when the successful queries ran in a different order. */
-static void restore_reading_order(octans_proto_reading_t *readings, uint8_t *order,
+static void restore_reading_order(octans_proto_reading_t *readings, uint16_t *order,
                                   size_t start, size_t end) {
     for (size_t i = start + 1; i < end; ++i) {
         if (order[i-1] <= order[i]) continue;
         octans_proto_reading_t r = readings[i];
-        uint8_t idx = order[i];
+        uint16_t idx = order[i];
         size_t j = i;
         while (j > start && order[j-1] > idx) {
             order[j] = order[j-1];
@@ -1433,7 +1433,7 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
     uint8_t incott_pending[OCTANS_MAX_HID_IFACES] = {0};
     uint16_t learned[OCTANS_MAX_HID_IFACES] = {0};
     uint8_t attempted[OCTANS_MAX_HID_IFACES] = {0};
-    uint8_t order[64];
+    uint16_t order[64];
     size_t pass_start = rcount;
     /* Persistent input, then exact and wildcard passes. Each pass runs
      * pinned, remembered and ordinary groups, in that order. Manual
@@ -1461,6 +1461,9 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
             if (pass < 0 ? !is_sc900 : (is_sc900 || is_wild != pass)) continue;
             if (routes[i] && p+1 != routes[i]) continue;
             if (!octans_proto_matches_iface(&g_protocols[p], info)) continue;
+            /* 受保护的 FA09 键盘只能进入被动会话，不能在其他协议行补发查询。 */
+            int listen_only = octans_fa09_passive(eng->keyboard_policy[i]);
+            if (listen_only && g_protocols[p].variant != VAR_KB_MCHOSE_BY) continue;
             octans_proto_reading_t r;
             attempted[i] = 1;
             int is_incott_wireless_feature = g_protocols[p].variant == VAR_INDEP_INCOTT_09 &&
@@ -1475,7 +1478,6 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
             int is_wob = g_protocols[p].variant == VAR_KB_WOB_RAINY75V2 &&
                          info->pid == 0x3071u && info->interface_num == 2 &&
                          info->input_len == 257u && info->output_len == 257u;
-            int listen_only = octans_fa09_passive(eng->keyboard_policy[i]);
             int is_by_fa09 = (eng->keyboard_policy[i] == FA09_MONKA || listen_only) &&
                              g_protocols[p].variant == VAR_KB_MCHOSE_BY;
             if (listen_only && !is_by_fa09) continue;
@@ -1645,11 +1647,11 @@ static int poll_devices(octans_engine_t *eng, int force_rescan, int manual, int 
                 if (eng->cfg.ui_notify && pass >= 0 && eng->keyboard_policy[i] == FA09_DEFAULT &&
                     octans_reading_is_live(&r))
                     learned[i] = matched;
-                order[rcount] = (uint8_t)i;
+                order[rcount] = (uint16_t)i;
                 readings[rcount++] = r;
                 if (dual_razer && rcount < 64 && !octans_merge_deferred(schedule, info->group_key, 1) &&
                     octans_razer_query_peer(info, &readings[rcount]))
-                    order[rcount++] = (uint8_t)i;
+                    order[rcount++] = (uint16_t)i;
                 /* A second remembered receiver can itself be slow or asleep. */
                 if (eng->cfg.ui_notify && added[i] && info->vid == 0x3837u && info->pid == 0x1018u &&
                     g_protocols[p].variant == VAR_INDEP_MCHOSE_HID4D && octans_reading_is_live(&r)) {

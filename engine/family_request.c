@@ -5286,6 +5286,17 @@ int octans_proto_parse_eweadn_x23se(const uint8_t *buf, size_t len, int scheme_c
     uint8_t level = buf[cmd + 7u];
     uint8_t charging = buf[cmd + 8u];
     if (level > 100u || charging == 0xFFu) return 0;
+    /* #147：该完整报文在鼠标关机后仍由接收器返回，属于不可信的固定满电。
+     * 标记为未知且不刷新采样时间；恢复正常报文后重新显示电量。 */
+    static const uint8_t ambiguous_full[64] = {0xF0,0x30,0xA5,0x95,0x2E,1,1,1,100,0};
+    int unverified = scheme_c == 1 && !memcmp(buf, ambiguous_full, sizeof(ambiguous_full));
+    out->cached_reading = (uint8_t)unverified;
+    if (unverified) {
+        out->battery_percent = -1;
+        out->power_state = OCTANS_PWR_UNKNOWN;
+        out->valid = 1;
+        return 1;
+    }
     out->battery_percent = (int8_t)level;
     out->power_state = charging ? OCTANS_PWR_CHARGING : OCTANS_PWR_DISCHARGING;
     out->valid = 1;
@@ -7715,7 +7726,22 @@ void octans_proto_classify_fa09(const octans_hid_info_t *ifaces, size_t count, u
 
         const wchar_t *instance;
         size_t instance_len = usb_hid_instance_prefix(control->path, &instance);
-        if (!instance_len) continue;
+        /* 身份页缺失或路径异常时保守监听，不能把受保护的 CX 接收器
+         * 误判为可主动写入的其他 FA09 键盘。 */
+        int fallback = octans_proto_is_cx_fa09_receiver(control) ? FA09_K98 : FA09_DEFAULT;
+        int action = fallback;
+        if (!instance_len) {
+            if (fallback == FA09_K98) {
+                /* 无法用实例前缀定位兄弟接口时，按同一组保守保护；组名也缺失时
+                 * 保护全部 FA09 接口，避免任一接口绕过被动边界。 */
+                for (size_t k = 0; k < count; ++k) {
+                    if (!is_fa09_receiver_interface(&ifaces[k])) continue;
+                    if (control->group_key[0] && strcmp(control->group_key, ifaces[k].group_key)) continue;
+                    policy[k] = k == i ? FA09_K98 : FA09_SKIP;
+                }
+            }
+            continue;
+        }
         for (size_t j = 0; j < count; ++j) {
             const octans_hid_info_t *feature_iface = &ifaces[j];
             if (feature_iface->usage_page != 0xFF04u || feature_iface->usage != 0x0002u ||
@@ -7730,15 +7756,16 @@ void octans_proto_classify_fa09(const octans_hid_info_t *ifaces, size_t count, u
                 n = octans_hid_get_feature(&dev, 0x06u, feature, sizeof(feature));
                 octans_hid_close(&dev);
             }
-            int action = n == (int)sizeof(feature) && feature[0] == 6
-                       ? octans_proto_fa09_policy(control, feature, sizeof(feature))
-                       : (octans_proto_is_cx_fa09_receiver(control) ? FA09_K98 : FA09_DEFAULT);
-            if (action == FA09_DEFAULT) continue;
-            for (size_t k = 0; k < count; ++k) {
-                if (is_fa09_receiver_collection(&ifaces[k], instance, instance_len))
-                    policy[k] = k == i ? (uint8_t)action : FA09_SKIP;
+            if (n == (int)sizeof(feature) && feature[0] == 6 && feature[2] == 2) {
+                int classified = octans_proto_fa09_policy(control, feature, sizeof(feature));
+                if (classified != FA09_DEFAULT) action = classified;
             }
-            break;
+            if (action != FA09_DEFAULT) break;
+        }
+        if (action == FA09_DEFAULT) continue;
+        for (size_t k = 0; k < count; ++k) {
+            if (is_fa09_receiver_collection(&ifaces[k], instance, instance_len))
+                policy[k] = k == i ? (uint8_t)action : FA09_SKIP;
         }
     }
 }
