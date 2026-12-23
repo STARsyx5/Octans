@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 
 #include "octans_core.h"
 #include "octans_version.h"
@@ -80,6 +81,8 @@ static void print_usage(void) {
         "  octans-cli.exe ble-scan [seconds]              Read Apple AirPods / Beats BLE levels\n"
         "  octans-cli.exe list --wait <seconds>           Wait for the first battery level\n"
         "  octans-cli.exe test-rule <ini_path>            Test external devices.ini rule file\n"
+        "  octans-cli.exe list-rules [ini_path]           仅解析规则，不访问设备\n"
+        "  octans-cli.exe reload-rules                    通知托盘重新加载用户规则\n"
         "  octans-cli.exe --once [--json] [--debug]       Alias for `list`\n"
         "  octans-cli.exe --version                       Print version\n",
         OCTANS_VERSION_STR,
@@ -236,15 +239,43 @@ static int run_discover(int debug_mode) {
     return 0;
 }
 
-static int run_test_rule(const char *path_u8) {
-    wchar_t wpath[MAX_PATH];
-    MultiByteToWideChar(CP_UTF8, 0, path_u8, -1, wpath, MAX_PATH);
-    wpath[MAX_PATH - 1] = L'\0';
-
+static int run_rules(int list_only, int path_index) {
+    int count = 0;
+    wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &count);
+    wchar_t path[MAX_PATH];
+    if (!args || path_index >= count) {
+        if (args) LocalFree(args);
+        return 2;
+    }
+    if (!path_index) {
+        DWORD length = GetEnvironmentVariableW(L"APPDATA", path, MAX_PATH);
+        if (!length || length >= MAX_PATH - 32) {
+            LocalFree(args);
+            return 2;
+        }
+        wcscat(path, L"\\Octans\\devices.ini");
+    }
+    /* 默认配置尚未创建是正常状态；已存在但无法读取或没有有效规则则必须报错。 */
+    int must_exist = path_index || GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
     octans_user_rule_t rules[OCTANS_MAX_USER_RULES];
-    size_t rcount = octans_user_rules_load_file(wpath, rules, OCTANS_MAX_USER_RULES);
+    size_t rcount = octans_user_rules_load_file(path_index ? args[path_index] : path, rules, OCTANS_MAX_USER_RULES);
+    LocalFree(args);
+    if (list_only) {
+        if (must_exist && !rcount)
+            fprintf(stderr, "规则文件不存在、无法读取或没有有效规则。\n");
+        for (size_t index = 0; index < rcount; ++index) {
+            const octans_user_rule_t *rule = &rules[index];
+            char name[256];
+            octans_wide_to_utf8(rule->name, name, sizeof(name));
+            printf("%s\t%04X:%04X\t%d\t%04X:%04X\t%s\t%s\t%s\n", rule->section,
+                   rule->vid, rule->pid, rule->interface_num, rule->usage_page, rule->usage,
+                   rule->is_auto ? "自动" : "手动",
+                   octans_user_rule_is_passive(rule) ? "被动" : "主动", name);
+        }
+        return rcount || !must_exist ? 0 : 1;
+    }
     if (rcount == 0) {
-        fprintf(stderr, "No valid rules loaded from %s\n", path_u8);
+        fprintf(stderr, "文件中没有可用的设备规则\n");
         return 1;
     }
 
@@ -259,7 +290,8 @@ static int run_test_rule(const char *path_u8) {
         int ok_this = 0;
         int saw_raw = 0;
         for (size_t i = 0; i < n; ++i) {
-            if (policy[i] == FA09_SKIP || octans_proto_no_power_group(&ifaces[i], ifaces, n) ||
+            if (policy[i] == FA09_SKIP || octans_fa09_passive(policy[i]) ||
+                octans_proto_no_power_group(&ifaces[i], ifaces, n) ||
                 octans_proto_rainy75_guard(&ifaces[i], ifaces, n) ||
                 !octans_user_rule_matches_iface(&rules[u], &ifaces[i])) continue;
             matched = 1;
@@ -453,7 +485,7 @@ int main(int argc, char **argv) {    SetConsoleOutputCP(CP_UTF8);
     }
 
     const char *cmd = NULL;
-    const char *rule_arg = NULL;
+    int rule_arg = 0;
     int dump_caps = 0;
     int raw_dump = 0;
     int redact_ids = 0;
@@ -507,8 +539,8 @@ int main(int argc, char **argv) {    SetConsoleOutputCP(CP_UTF8);
             list_wait_ms = secs * 1000;
         } else if (arg[0] != '-' && cmd == NULL) {
             cmd = arg;
-        } else if (arg[0] != '-' && cmd != NULL && strcmp(cmd, "test-rule") == 0 && rule_arg == NULL) {
-            rule_arg = arg;
+        } else if (arg[0] != '-' && cmd && (!strcmp(cmd, "test-rule") || !strcmp(cmd, "list-rules")) && !rule_arg) {
+            rule_arg = i;
         } else if (arg[0] != '-' && cmd != NULL && strcmp(cmd, "ble-scan") == 0 && !ble_seconds_set) {
             ble_seconds = atoi(arg);
             ble_seconds_set = 1;
@@ -533,12 +565,23 @@ int main(int argc, char **argv) {    SetConsoleOutputCP(CP_UTF8);
     if (strcmp(cmd, "ble-scan") == 0) {
         return run_ble_scan(ble_seconds);
     }
+    if (!strcmp(cmd, "list-rules")) return run_rules(1, rule_arg);
+    if (!strcmp(cmd, "reload-rules")) {
+        HWND monitor = FindWindowW(L"OctansAppCtrlWnd", L"OctansCtrl");
+        UINT reload = RegisterWindowMessageW(L"OctansReloadRulesMsg");
+        if (!monitor || !reload || !PostMessageW(monitor, reload, 0, 0)) {
+            fprintf(stderr, "未能通知托盘，下次启动时会自动读取规则。\n");
+            return 1;
+        }
+        puts("已通知托盘重新加载规则。");
+        return 0;
+    }
     if (strcmp(cmd, "test-rule") == 0) {
         if (!rule_arg) {
             fprintf(stderr, "Usage: octans-cli.exe test-rule <ini_path>\n");
             return 2;
         }
-        return run_test_rule(rule_arg);
+        return run_rules(0, rule_arg);
     }
 
     octans_config_t cfg;

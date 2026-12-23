@@ -49,6 +49,8 @@ Type: files; Name: "{autoprograms}\Octans\Octans 添加设备向导.lnk"
 Source: "..\build\Octans.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\octans-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Octans-Diagnostics.cmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\.agents\skills\octans-device\SKILL.md"; DestDir: "{app}\skills\octans-device"; Flags: ignoreversion
+Source: "..\.agents\skills\octans-device\Import-Device.ps1"; DestDir: "{app}\skills\octans-device"; Flags: ignoreversion
 Source: "..\build\fonts\AnthropicSerifWebText.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]

@@ -160,6 +160,8 @@ static void test_agent_prompt(void) {
     ASSERT_TRUE(strstr(out, "brand=\"WOB\" model=\"Rainy75 秘银\" link=2.4G") != NULL);
     ASSERT_TRUE(strstr(out, "model=\"B\\\"C\" link=NearLink") != NULL);
     ASSERT_TRUE(strstr(out, "CancelIoEx") && strstr(out, "build.ps1"));
+    ASSERT_TRUE(strstr(out, "$octans-device") && strstr(out, "Import-Device.ps1") &&
+                strstr(out, "%APPDATA%\\Octans\\devices.ini"));
     ASSERT_TRUE(strstr(out, "【角色与目标】") == out && strstr(out, "【验收与交付】"));
     ASSERT_TRUE(strstr(out, "Rainy75") && strstr(out, "K98") && strstr(out, "GetFeature"));
     ASSERT_TRUE(!octans_agent_prompt(&tb, dev, 2, "#OCTANS-DIAG v1", 1, "zh-CN"));
@@ -1781,6 +1783,7 @@ static void test_user_rules_and_broad(void) {
         L"[MvStepRule]\r\n"
         L"vid = ABCD\r\n"
         L"pid = 0001\r\n"
+        L"conn = 2.4g\r\n"
         L"tx = feature\r\n"
         L"req_hex = AA 55\r\n"
         L"req_len = 8\r\n"
@@ -1825,6 +1828,16 @@ static void test_user_rules_and_broad(void) {
     uint8_t bad_rep[17] = {0x09, 0x04, 0, 0, 0, 0, 82, 0x01};
     octans_reading_init(&out);
     ASSERT_EQ_INT(0, octans_user_rule_parse_reply(&rules[1], bad_rep, sizeof(bad_rep), &out));
+
+    /* 显式连接方式必须区分蓝牙与 USB，未声明时保持原有通配行为。 */
+    ASSERT_EQ_INT(1, rules[2].has_conn);
+    hinf.vid = 0xABCDu;
+    hinf.pid = 0x0001u;
+    hinf.usage_page = 0u;
+    hinf.is_bluetooth = 1;
+    ASSERT_EQ_INT(0, octans_user_rule_matches_iface(&rules[2], &hinf));
+    hinf.is_bluetooth = 0;
+    ASSERT_EQ_INT(1, octans_user_rule_matches_iface(&rules[2], &hinf));
 
     /* xor_all checksum + mv_be + chg_eq */
     ASSERT_EQ_INT(1, octans_user_rule_build_req(&rules[2], 8u, req, sizeof(req), &rlen));

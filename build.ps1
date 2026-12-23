@@ -136,7 +136,7 @@ if ($LASTEXITCODE -ne 0) { throw "octans_ui_api.h C++ syntax check failed." }
 
 Write-Host "[2/7] Building build\octans-cli.exe (Headless Release -Os)..."
 $cliArgs = @("-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-ffunction-sections", "-fdata-sections", "-Iinclude") +
-           $coreSources + $engineSources + @("cli\main.c", "-o", "build\octans-cli.exe", "-Wl,--gc-sections", "-s") + $backendLibs
+           $coreSources + $engineSources + @("cli\main.c", "-o", "build\octans-cli.exe", "-Wl,--gc-sections", "-s", "-lshell32") + $backendLibs
 & clang @cliArgs
 if ($LASTEXITCODE -ne 0) { throw "Failed to build build\octans-cli.exe." }
 
@@ -233,6 +233,10 @@ $scanArgs = $cFlags + @("tests\test_device_scan.c", "-o", "build\test_device_sca
 if ($LASTEXITCODE -ne 0) { throw "Device scan test compilation failed." }
 & .\build\test_device_scan.exe
 if ($LASTEXITCODE -ne 0) { throw "Device scan tests failed." }
+
+# 导入器同时兼容 Windows PowerShell 5.1 与 PowerShell 7。
+& .\tests\test_device_import.ps1 -Cli (Join-Path (Get-Location) 'build\octans-cli.exe')
+if ($LASTEXITCODE -ne 0) { throw "用户规则导入测试失败" }
 
 $linkFlags = @("-mwindows", "-municode", "-nostdlib++", "-Wl,--gc-sections")
 if (-not $DebugBuild) {

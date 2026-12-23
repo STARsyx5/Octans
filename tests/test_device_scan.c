@@ -197,6 +197,14 @@ int __wrap_octans_hid_write_output_intr_only(octans_hid_dev_t *dev, const uint8_
 }
 
 int __wrap_octans_hid_read_input(octans_hid_dev_t *dev, uint8_t *b, size_t cap, uint32_t ms) {
+    if (dev->input_len == 12 && !dev->can_write) {
+        CHECK(cap >= 12 && ms <= 80);
+        memset(b, 0, 12);
+        b[0] = 7;
+        b[1] = 0x31;
+        b[3] = 72;
+        return 12;
+    }
     if (devices[0].pid == 0x1CAC) {
         CHECK(cap>=64);
         if (command==0x11 && cetra_mask<0) return 0;
@@ -1331,6 +1339,39 @@ static void test_shared_receivers(void) {
     replay = 0;
 }
 
+static void test_personal_device(const wchar_t *dir) {
+    wchar_t path[MAX_PATH];
+    swprintf(path, MAX_PATH, L"%ls\\devices.ini", dir);
+    devices[0] = (octans_hid_info_t){.vid=0xFEEE, .pid=0x1234, .interface_num=2, .usage_page=0xFF02,
+        .usage=2, .input_len=12, .group_key="personal", .path=L"hid#dev#one&0001#x"};
+    present = 1;
+    replay = 1;
+    opens = closes = 0;
+    octans_config_t config = {0};
+    octans_engine_t *engine = octans_engine_create(&config);
+    CHECK(octans_user_rules_save_section(path, L"[my_mouse_01]\nname=示例鼠标\nkind=mouse\nconn=2.4g\n"
+        L"vid=FEEE\npid=1234\ninterface=2\nusage_page=FF02\nusage=0002\n"
+        L"tx=listen\nresp_head=07 31\nbatt_offset=3\nbatt_mode=percent\n") == 0);
+    octans_user_rule_t rule;
+    CHECK(octans_user_rules_load_file(path, &rule, 1) == 1);
+    CHECK(octans_user_rule_matches_iface(&rule, devices));
+    devices[0].is_bluetooth = 1;
+    CHECK(!octans_user_rule_matches_iface(&rule, devices));
+    devices[0].is_bluetooth = 0;
+    octans_engine_reload_rules(engine);
+    for (int launch = 0; launch < 2; ++launch) {
+        if (launch) engine = octans_engine_create(&config);
+        octans_device_view_t view;
+        CHECK(!octans_engine_poll(engine, 1));
+        CHECK(octans_engine_get_devices(engine, &view, 1) == 1);
+        CHECK(view.battery_percent == 72 && view.kind == OCTANS_DEV_MOUSE && !wcscmp(view.name, L"示例鼠标"));
+        octans_engine_destroy(engine);
+    }
+    CHECK(opens == 2 && opens == closes);
+    CHECK(DeleteFileW(path));
+    replay = 0;
+}
+
 int main(void) {
     wchar_t tmp[MAX_PATH], root[MAX_PATH], dir[MAX_PATH], ini[MAX_PATH];
     DWORD len = GetTempPathW(MAX_PATH, tmp);
@@ -1366,6 +1407,7 @@ int main(void) {
     test_shared_receivers();
     test_vendor_identity();
     test_gt98();
+    test_personal_device(dir);
     octans_hid_set_stop_event(NULL);
     CloseHandle(stop);
     DeleteFileW(ini);
