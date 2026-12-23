@@ -91,7 +91,7 @@ try {
     $ansiTarget = Join-Path $root 'Octans\ansi.ini'
     $ansiRule = $sample.Replace('demo_1','legacy_1').Replace('测试耳机','旧鼠标').Replace('headset','mouse')
     # 引擎以 CP_ACP 回退，因此测试必须使用同一系统代码页，不能固定为 CP936。
-    [IO.File]::WriteAllText($ansiTarget, $ansiRule, [Text.Encoding]::Default)
+    [IO.File]::WriteAllText($ansiTarget, $ansiRule, [Text.Encoding]::GetEncoding(0))
     $legacyName = [string][char]0x65e7 + [string][char]0x9f20 + [string][char]0x6807
     $ansiRows = @(& $Cli list-rules $ansiTarget)
     if ($LASTEXITCODE -ne 0 -or $ansiRows.Count -ne 1 -or

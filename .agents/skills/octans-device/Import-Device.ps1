@@ -13,6 +13,8 @@ $source = Get-Item -LiteralPath $Path -ErrorAction Stop
 $directory = Join-Path $env:APPDATA 'Octans'
 $target = Join-Path $directory 'devices.ini'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
+# GetEncoding(0) 在 .NET Framework 与 .NET 中均表示 Windows 系统 ANSI 代码页。
+$ansi = [Text.Encoding]::GetEncoding(0)
 
 function Read-DeviceText([string]$File) {
     $bytes = [IO.File]::ReadAllBytes($File)
@@ -27,7 +29,7 @@ function Read-DeviceText([string]$File) {
         }
         # 与引擎一致：优先严格 UTF-8，旧版 ANSI 文件按系统代码页回退。
         try { $content = $utf8.GetString($text) }
-        catch [Text.DecoderFallbackException] { $content = [Text.Encoding]::Default.GetString($text) }
+        catch [Text.DecoderFallbackException] { $content = $ansi.GetString($text) }
     }
     if ($content.Contains([char]0)) { throw '检测到空字符，请检查编码。' }
     return $content
