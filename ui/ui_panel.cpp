@@ -1312,7 +1312,7 @@ static void RenderPanel(HDC paint_dc = nullptr) {
                     set_card_col(accent);
                     DrawLightningBolt(g_panel.d2d_factory.Get(), ctx, brush.Get(), bx, by, 5.4f);
                 }
-            } else if (card_style == TRAY_STYLE_PULSAR) {
+            } else if (card_style == TRAY_STYLE_PULSAR || card_style == TRAY_STYLE_STACK) {
                 /* Scheme 3 (Pulsar): 12-Segment Precision Radial Dial + sleek outline icon */
                 ComPtr<ID2D1SolidColorBrush> act_b, trk_b;
                 D2D1_COLOR_F ac = accent;

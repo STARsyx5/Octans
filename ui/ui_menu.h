@@ -8,10 +8,10 @@ namespace octans_ui {
 struct ThemePalette;
 
 // Shared by the display-style selector and the connection picker.
-void LayoutFourSegments(D2D1_RECT_F track, D2D1_RECT_F *segments);
-void DrawFourSegments(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush, IDWriteTextFormat *font,
+void LayoutSegments(D2D1_RECT_F track, D2D1_RECT_F *segments, int count);
+void DrawSegments(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush, IDWriteTextFormat *font,
                       const ThemePalette &palette, bool dark, float theme, float position,
-                      D2D1_RECT_F track, const D2D1_RECT_F *segments, const wchar_t *const *names);
+                      D2D1_RECT_F track, const D2D1_RECT_F *segments, const wchar_t *const *names, int count);
 void DrawDeleteRow(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush, ID2D1StrokeStyle *stroke,
                    IDWriteTextFormat *font, D2D1_RECT_F row, bool dark, bool hovered);
 

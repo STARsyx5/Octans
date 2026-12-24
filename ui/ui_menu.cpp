@@ -55,6 +55,7 @@ enum HitZone : int {
     HIT_SEG_NEBULA,
     HIT_SEG_PULSAR,
     HIT_SEG_QUASAR,
+    HIT_SEG_STACK,
     HIT_SLIDER,
     HIT_DELETE_DEVICE,
     HIT_SETTINGS,
@@ -112,7 +113,7 @@ struct MenuState {
     bool anim_active = false;
     LARGE_INTEGER qpc_freq = {};
     LARGE_INTEGER qpc_last = {};
-    float seg_pos = 0.0f;         /* 0.0 = Octans, 1.0 = Nebula, 2.0 = Pulsar, 3.0 = Quasar */
+    float seg_pos = 0.0f;
     float seg_target = 0.0f;
     ThemeSelector theme;
     bool theme_focus = false;
@@ -133,7 +134,7 @@ struct MenuState {
     float div_style_y = 0.0f;
     float style_label_y = 0.0f;
     D2D1_RECT_F rc_seg_wrap = {};
-    D2D1_RECT_F rc_seg[4] = {};
+    D2D1_RECT_F rc_seg[TRAY_STYLE_COUNT] = {};
     D2D1_RECT_F rc_slider_hit = {};
     D2D1_RECT_F rc_slider_track = {};
     float slider_label_y = 0.0f;
@@ -389,21 +390,21 @@ static D2D1_COLOR_F LerpColor(const D2D1_COLOR_F &a, const D2D1_COLOR_F &b, floa
     );
 }
 
-void LayoutFourSegments(D2D1_RECT_F track, D2D1_RECT_F *segments) {
-    const float width = (track.right - track.left - 5.f) / 4;
-    for (int i = 0; i < 4; ++i) {
+void LayoutSegments(D2D1_RECT_F track, D2D1_RECT_F *segments, int count) {
+    const float width = (track.right - track.left - 5.f) / count;
+    for (int i = 0; i < count; ++i) {
         const float left = track.left + 2.5f + width * i;
         segments[i] = MakeRect(left, track.top + 2.5f, left + width, track.bottom - 2.5f);
     }
 }
 
-void DrawFourSegments(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush, IDWriteTextFormat *font,
+void DrawSegments(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush, IDWriteTextFormat *font,
                       const ThemePalette &pal, bool dk, float tb, float position, D2D1_RECT_F track,
-                      const D2D1_RECT_F *segments, const wchar_t *const *names) {
+                      const D2D1_RECT_F *segments, const wchar_t *const *names, int count) {
     brush->SetColor(dk ? MakeColor(1, 1, 1, 0.08f) : MakeColor(0, 0, 0, 0.06f));
     rt->FillRoundedRectangle(MakeRoundedRect(track, 9.0f, 9.0f), brush);
 
-    float sp = ClampF(position, 0.0f, 3.0f);
+    float sp = ClampF(position, 0.0f, static_cast<float>(count - 1));
     float seg_w = segments[0].right - segments[0].left;
     float pill_l = segments[0].left + sp * seg_w;
     D2D1_RECT_F pill_rc = MakeRect(pill_l, segments[0].top, pill_l + seg_w, segments[0].bottom);
@@ -418,7 +419,7 @@ void DrawFourSegments(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush, IDWrit
     brush->SetColor(dk ? MakeColor(1, 1, 1, 0.12f) : MakeColor(0, 0, 0, 0.07f));
     rt->DrawRoundedRectangle(MakeRoundedRect(pill_rc, 7.0f, 7.0f), brush, 0.8f);
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < count; ++i) {
         float dist = fabsf(sp - static_cast<float>(i));
         float active_w = ClampF(1.0f - dist, 0.0f, 1.0f);
         brush->SetColor(LerpColor(pal.text_secondary, pal.text_primary, active_w));
@@ -576,12 +577,11 @@ static void LayoutMenu(MenuState &m) {
             m.div_style_y = 0.0f;
         }
 
-        /* Display Style Section Header + 4-Way Cosmic Segmented Control (Octans | Nebula | Pulsar | Quasar) */
         m.style_label_y = y;
         y += 19.0f;
         float seg_h = 30.0f;
         m.rc_seg_wrap = MakeRect(inner_l, y, inner_r, y + seg_h);
-        LayoutFourSegments(m.rc_seg_wrap, m.rc_seg);
+        LayoutSegments(m.rc_seg_wrap, m.rc_seg, TRAY_STYLE_COUNT);
         y += seg_h + 11.0f;
 
         /* Live Tray Size Slider Section */
@@ -596,7 +596,7 @@ static void LayoutMenu(MenuState &m) {
         m.div_style_y = 0.0f;
         m.style_label_y = 0.0f;
         m.rc_seg_wrap = {};
-        for (int i = 0; i < 4; ++i) m.rc_seg[i] = {};
+        for (auto &segment : m.rc_seg) segment = {};
         m.slider_label_y = 0.0f;
         m.rc_slider_hit = {};
         m.rc_slider_track = {};
@@ -1030,9 +1030,10 @@ static void RenderMenuToDC(MenuState &m, HDC target_dc) {
                 rt->DrawText(style_hdr, static_cast<UINT32>(wcslen(style_hdr)), m.fmt_small.Get(),
                              MakeRect(lbl_l, m.style_label_y, lbl_r, m.style_label_y + 18.0f), b.Get());
 
-                static const wchar_t *kStyleNames[4] = { L"Octans", L"Nebula", L"Pulsar", L"Quasar" };
-                DrawFourSegments(rt, b.Get(), m.fmt_seg.Get(), pal, dk, tb, m.seg_pos,
-                                 m.rc_seg_wrap, m.rc_seg, kStyleNames);
+                static const wchar_t *const kStyleNames[] = { L"Octans", L"Nebula", L"Pulsar", L"Quasar", L"Nova" };
+                static_assert(ARRAYSIZE(kStyleNames) == TRAY_STYLE_COUNT);
+                DrawSegments(rt, b.Get(), m.fmt_seg.Get(), pal, dk, tb, m.seg_pos,
+                                 m.rc_seg_wrap, m.rc_seg, kStyleNames, TRAY_STYLE_COUNT);
 
                 /* Live Continuous Tray Size Slider */
                 b->SetColor(pal.text_secondary);
@@ -1062,8 +1063,8 @@ static void RenderMenuToDC(MenuState &m, HDC target_dc) {
                     rt->FillRoundedRectangle(MakeRoundedRect(fill_rc, 2.2f, 2.2f), b.Get());
                 }
 
-                for (int t = 0; t <= 6; ++t) {
-                    float tx = LerpF(tl, tr, static_cast<float>(t) / 6.0f);
+                for (int t = 0; t <= kTrayScaleTicks; ++t) {
+                    float tx = LerpF(tl, tr, static_cast<float>(t) / kTrayScaleTicks);
                     bool is_def = (t == 2);
                     b->SetColor(is_def ? accent : (dk ? MakeColor(1, 1, 1, 0.22f) : MakeColor(0, 0, 0, 0.18f)));
                     rt->FillEllipse(MakeEllipse(tx, ty + 9.5f, is_def ? 1.8f : 1.2f, is_def ? 1.8f : 1.2f), b.Get());
@@ -1286,10 +1287,8 @@ static int HitTestMenu(const MenuState &m, float dx, float dy) {
         }
     }
     if (m.has_style_size) {
-        if (PtInR(m.rc_seg[0], dx, dy)) return HIT_SEG_OCTANS;
-        if (PtInR(m.rc_seg[1], dx, dy)) return HIT_SEG_NEBULA;
-        if (PtInR(m.rc_seg[2], dx, dy)) return HIT_SEG_PULSAR;
-        if (PtInR(m.rc_seg[3], dx, dy)) return HIT_SEG_QUASAR;
+        for (int index = 0; index < TRAY_STYLE_COUNT; ++index)
+            if (PtInR(m.rc_seg[index], dx, dy)) return HIT_SEG_OCTANS + index;
         if (PtInR(m.rc_slider_hit, dx, dy)) return HIT_SLIDER;
     }
     if (m.has_delete_device && PtInR(m.rc_delete, dx, dy)) return HIT_DELETE_DEVICE;
@@ -1313,7 +1312,7 @@ static void UpdateSliderFromX(MenuState &m, float dx) {
     float tr = m.rc_slider_track.right;
     if (tr <= tl) return;
     float raw = ClampF((dx - tl) / (tr - tl), 0.0f, 1.0f) * kMaxTrayScale;
-    for (int t = 0; t <= 6; ++t) {
+    for (int t = 0; t <= kTrayScaleTicks; ++t) {
         float tick = static_cast<float>(t) * 0.25f;
         if (fabsf(raw - tick) < 0.04f) {
             raw = tick;
@@ -1589,10 +1588,9 @@ static LRESULT CALLBACK AppleMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     case HIT_SEG_OCTANS:
                     case HIT_SEG_NEBULA:
                     case HIT_SEG_PULSAR:
-                    case HIT_SEG_QUASAR: {
-                        int si = (hz == HIT_SEG_OCTANS) ? 0
-                            : ((hz == HIT_SEG_NEBULA) ? 1
-                            : ((hz == HIT_SEG_PULSAR) ? 2 : 3));
+                    case HIT_SEG_QUASAR:
+                    case HIT_SEG_STACK: {
+                        const int si = hz - HIT_SEG_OCTANS;
                         if (m->style_size_per_device) {
                             ActionSetDeviceStyle(m->device_id, si);
                         } else {

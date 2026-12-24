@@ -27,6 +27,7 @@ enum SettingsHit : int {
     SET_HIT_ALERT,
     SET_HIT_ALERT_MINUS,
     SET_HIT_ALERT_PLUS,
+    SET_HIT_DIGIT_COLOR,
     SET_HIT_NEBULA,
     SET_HIT_AUTOSTART,
     SET_HIT_AUTO_UPDATE,
@@ -116,6 +117,7 @@ struct SettingsState {
     float upd_target = 0.0f;
     float fixed_pos = 0.0f;
     float ink_pos = 0.0f;
+    D2D1_RECT_F rc_digit_color = {};
     D2D1_RECT_F rc_nebula = {};
     float layout_limit = 0.0f;
     float mode_pos = 0, expanded = 0, numbers_pos = 0, bold_pos = 0;
@@ -215,8 +217,10 @@ static void LayoutSettings(SettingsState &s, float max_logical_h = 0.0f) {
                                 tr_r, s.rc_theme_row.bottom - (compact ? 2 : 3)));
     }
     const float dropdown = compact ? 44 : 50;
-    float gen_y = first_end + dropdown * s.nebula_pos;
-    s.rc_nebula = MakeRect(card_l + 4, first_end + 3, card_r - 4, first_end + dropdown - 3);
+    const float color_end = first_end + dropdown;
+    s.rc_digit_color = MakeRect(card_l + 4, first_end + 3, card_r - 4, color_end - 3);
+    float gen_y = color_end + dropdown * s.nebula_pos;
+    s.rc_nebula = MakeRect(card_l + 4, color_end + 3, card_r - 4, color_end + dropdown - 3);
     float row_h = compact ? 44.0f : 52.0f;
     float mode_y = gen_y + row_h * 2.0f;
     s.rc_autostart = MakeRect(card_l + 4, gen_y + 2, card_r - 4, gen_y + row_h - 2);
@@ -863,6 +867,9 @@ static BOOL CALLBACK CollectMonitorOption(HMONITOR monitor, HDC, LPRECT, LPARAM 
 
 static void DismissSettings(SettingsState &s);
 
+static constexpr StrId kDigitColors[] = { STR_THEME_AUTO, STR_WHITE, STR_BLACK, STR_BLUE, STR_YELLOW };
+static_assert(ARRAYSIZE(kDigitColors) == DIGIT_COLOR_COUNT);
+
 static constexpr StrId kAnchorNames[] = {
     STR_THEME_AUTO, STR_ANCHOR_CUSTOM, STR_ANCHOR_FIRST,
     STR_ANCHOR_BEFORE, STR_ANCHOR_AFTER, STR_ANCHOR_LAST
@@ -1288,7 +1295,7 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                 s.theme.Draw(rt, b.Get(), s.d2d_factory.Get(), s.round_stroke.Get(), s.dwrite.Get(),
                              s.fmt_sub.Get(), tb, s.hover_zone - SET_HIT_THEME_AUTO,
                              s.keyboard_focus ? s.focused_hit - SET_HIT_THEME_AUTO : -1, custom_theme);
-                float top_div = (s.rc_theme_row.bottom + s.rc_nebula.top) * 0.5f;
+                float top_div = (s.rc_theme_row.bottom + s.rc_digit_color.top) * 0.5f;
                 b->SetColor(div_col);
                 rt->DrawLine(MakePt(s.rc_gen_card.left + 12.0f, top_div), MakePt(s.rc_gen_card.right - 12.0f, top_div), b.Get(), 1.0f);
             }
@@ -1353,11 +1360,9 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                 step_label(s.rc_minus, L"\u2212", SET_HIT_ALERT_MINUS, enabled && pct > 5);
                 step_label(step, value, SET_HIT_NONE, enabled);
                 step_label(s.rc_plus, L"+", SET_HIT_ALERT_PLUS, enabled && pct < 30);
-                if (s.nebula_pos > 0) {
-                    b->SetColor(div_col);
-                    const float line = s.rc_nebula.top - 3;
-                    rt->DrawLine(MakePt(26, line), MakePt(s.logical_w - 26, line), b.Get(), 1);
-                }
+                b->SetColor(div_col);
+                const float line = s.rc_digit_color.top - 3;
+                rt->DrawLine(MakePt(26, line), MakePt(s.logical_w - 26, line), b.Get(), 1);
             } else {
                 draw_switch_row(s.rc_autostart, SET_HIT_AUTOSTART, Tr(STR_AUTOSTART), Tr(STR_AUTOSTART_DESC), s.auto_pos);
                 float mid_y = (s.rc_autostart.bottom + s.rc_auto_update.top) * 0.5f;
@@ -1395,6 +1400,14 @@ static void RenderSettingsToDC(SettingsState &s, HDC target_dc) {
                 rt->DrawLine(MakePt(arrow_x, arrow_y + 2.0f * dir), MakePt(arrow_x + 3.8f, arrow_y - 1.8f * dir), b.Get(), 1.35f, s.round_stroke.Get());
             };
 
+            draw_dropdown_row(s.rc_digit_color, SET_HIT_DIGIT_COLOR, Tr(STR_DIGIT_COLOR),
+                              Tr(!s.id[0] && HasCustomField(DISP_DIGIT_COLOR) ? STR_PER_DEVICE :
+                                 kDigitColors[s.prefs.digit_color]));
+            if (!s.id[0] || s.nebula_pos > 0) {
+                const float line = s.rc_digit_color.bottom + 3;
+                b->SetColor(div_col);
+                rt->DrawLine(MakePt(26, line), MakePt(s.logical_w - 26, line), b.Get(), 1);
+            }
             if (s.nebula_pos > 0) {
                 float bottom = s.rc_autostart.top - 2;
                 rt->PushAxisAlignedClip(MakeRect(18, s.rc_nebula.top - 3, s.logical_w - 18, bottom),
@@ -1705,6 +1718,7 @@ static int HitTestSettings(const SettingsState &s, float dx, float dy) {
         int segment = s.theme.Hit(dx, dy);
         if (segment >= 0) return SET_HIT_THEME_AUTO + segment;
     }
+    if (PtInS(s.rc_digit_color, dx, dy)) return SET_HIT_DIGIT_COLOR;
     if (s.nebula_pos > .98f && PtInS(s.rc_nebula, dx, dy)) return SET_HIT_NEBULA;
     if (!s.id[0]) {
         if (PtInS(s.rc_autostart, dx, dy)) return SET_HIT_AUTOSTART;
@@ -1775,6 +1789,24 @@ static void ChangeMode(SettingsState &s, BatteryDisplayMode mode) {
 }
 
 static void ShowAppearanceDropdown(SettingsState &s, int hit) {
+    if (hit == SET_HIT_DIGIT_COLOR) {
+        DropdownItem colors[DIGIT_COLOR_COUNT] = {};
+        const bool mixed = !s.id[0] && HasCustomField(DISP_DIGIT_COLOR);
+        for (int index = 0; index < DIGIT_COLOR_COUNT; ++index) {
+            wcsncpy(colors[index].label, Tr(kDigitColors[index]), ARRAYSIZE(colors[index].label) - 1);
+            colors[index].selected = !mixed && s.prefs.digit_color == index;
+        }
+        s.open_dropdown_hit = hit;
+        bool outside = false;
+        const int choice = ShowSettingsDropdown(s, s.rc_digit_color, colors, DIGIT_COLOR_COUNT, &outside);
+        if (outside) { DismissSettings(s); return; }
+        if (choice >= 0 && choice < DIGIT_COLOR_COUNT) {
+            s.prefs.digit_color = ParseDigitColor(choice);
+            ApplyDisplay(s.id, s.prefs, DISP_DIGIT_COLOR);
+        }
+        RepaintSettings(s);
+        return;
+    }
     const bool ink = hit == SET_HIT_NEBULA;
     if (ink ? !UsesNebula(s.id) : s.prefs.display_mode == DISPLAY_MODE_TRAY_ONLY) return;
     static constexpr CapsuleAnchor anchors[] = {
@@ -2117,7 +2149,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     ShowQueryModeDropdown(*s);
                 } else if (hz == SET_HIT_POLL_INTERVAL) {
                     ShowPollIntervalDropdown(*s);
-                } else if (hz == SET_HIT_ANCHOR || hz == SET_HIT_NEBULA) {
+                } else if (hz == SET_HIT_ANCHOR || hz == SET_HIT_NEBULA || hz == SET_HIT_DIGIT_COLOR) {
                     ShowAppearanceDropdown(*s, hz);
                 } else if (hz == SET_HIT_NUMBERS || hz == SET_HIT_BOLD || hz == SET_HIT_BACKGROUND) {
                     ToggleCapsuleOption(*s, hz);
@@ -2147,6 +2179,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     s->focused_hit = s->id[0] ? SET_HIT_ALERT : SET_HIT_THEME_AUTO + static_cast<int>(s->prefs.theme_mode);
                 } else if (s->focused_hit == SET_HIT_ALERT ||
                            (s->focused_hit >= SET_HIT_THEME_AUTO && s->focused_hit <= SET_HIT_THEME_DARK)) {
+                    s->focused_hit = SET_HIT_DIGIT_COLOR;
+                } else if (s->focused_hit == SET_HIT_DIGIT_COLOR) {
                     s->focused_hit = UsesNebula(s->id) ? SET_HIT_NEBULA : SET_HIT_DISPLAY_MODE;
                 } else if (s->focused_hit == SET_HIT_NEBULA) {
                     s->focused_hit = SET_HIT_DISPLAY_MODE;
@@ -2236,7 +2270,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     ToggleCapsuleOption(*s, s->focused_hit);
                     return 0;
                 }
-                if (s->focused_hit == SET_HIT_ANCHOR || s->focused_hit == SET_HIT_NEBULA) {
+                if (s->focused_hit == SET_HIT_ANCHOR || s->focused_hit == SET_HIT_NEBULA ||
+                    s->focused_hit == SET_HIT_DIGIT_COLOR) {
                     ShowAppearanceDropdown(*s, s->focused_hit);
                     return 0;
                 }

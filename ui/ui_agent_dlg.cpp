@@ -280,8 +280,8 @@ void Paint(HDC dc) {
             const wchar_t *names[] = {linkName(0),linkName(1),linkName(2),linkName(3)};
             float slide = s.animate ? 1.f-expf(-.022f*float(elapsed)) : 1.f;
             s.selected = LerpF(s.from, float(d.connection), slide);
-            DrawFourSegments(rt, b, s.segment.Get(), pal, dark, dark ? 1.f : 0.f,
-                             s.selected, s.track, s.rect+Radio, names);
+            DrawSegments(rt, b, s.segment.Get(), pal, dark, dark ? 1.f : 0.f,
+                             s.selected, s.track, s.rect+Radio, names, ARRAYSIZE(names));
             line(25,y+165,325,y+165,edge);
             DrawDeleteRow(rt, b, s.stroke.Get(), s.label.Get(), s.rect[Remove], dark,
                           s.hover == Remove || s.pressed == Remove);
@@ -338,7 +338,7 @@ void Layout() {
         r[Brand] = MakeRect(24,y+63,134,y+95);
         r[Model] = MakeRect(143,y+63,326,y+95);
         s.track = MakeRect(23,y+127,327,y+157);
-        LayoutFourSegments(s.track, r+Radio);
+        LayoutSegments(s.track, r+Radio, 4);
         r[Scan] = primary;
     } else {
         r[Back] = MakeRect(14,bottom-38,102,bottom);

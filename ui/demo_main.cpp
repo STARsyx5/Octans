@@ -388,7 +388,7 @@ static bool DemoHandleKey(WPARAM vk, void *ctx) {
     if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT){ DemoStepCount(-1); return true; }
     if (vk == 'R') { ActionTriggerRefresh();    return true; }
     if (vk == 'S') {
-        int next_i = (static_cast<int>(GetState().tray_style) + 1) % 4;
+        int next_i = (static_cast<int>(GetState().tray_style) + 1) % TRAY_STYLE_COUNT;
         ActionToggleTrayStyle(static_cast<TrayStyle>(next_i));
         return true;
     }

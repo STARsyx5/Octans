@@ -199,6 +199,11 @@ if ($LASTEXITCODE -ne 0) { throw "Settings layout test compile failed" }
 & .\build\test_settings_layout.exe
 if ($LASTEXITCODE -ne 0) { throw "Settings layout test failed" }
 
+& clang++ @uiFlags -nostdlib++ "-Wl,--gc-sections" tests\test_taskbar_style.cpp $libOut @uiLibs -lhid -o build\test_taskbar_style.exe
+if ($LASTEXITCODE -ne 0) { throw "任务栏样式测试编译失败" }
+& .\build\test_taskbar_style.exe
+if ($LASTEXITCODE -ne 0) { throw "任务栏样式测试失败" }
+
 Write-Host "[5/7] Building build\Octans.exe (Combined Tray App)..."
 $resObj = "build\obj_app\octans_res.o"
 & windres -I app -I assets app\octans.rc -O coff -o $resObj

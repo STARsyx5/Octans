@@ -22,6 +22,9 @@ struct BatteryCapsule {
     RECT cell = {};
     RECT from = {}, to = {};
     DisplayPrefs prefs;
+    float scale = kDefaultTrayScale;
+    bool stacked = false;
+    int icon_px = 0;
     int rendered_px = 0;
     bool rendered_dark = false;
     CapsuleInk ink = {};
@@ -198,7 +201,6 @@ struct TaskbarWidget {
     char moving_id[64] = {};
     char preview_id[64] = {};
     int gap = 0;
-    int icon_px = 0;
 
     bool dark = false;
     bool ink_dark = false;
@@ -1109,6 +1111,31 @@ static_assert(CapsuleLength(true, false, kDefaultCapsuleGap) == 68 &&
               CapsuleLength(false, false, kMaxCapsuleGap) == 30 &&
               CapsuleLength(true, false, kMaxCapsuleGap) - CapsuleLength(true, false, 0) == kMaxCapsuleGap);
 
+struct CapsuleGeometry {
+    int icon;
+    int length;
+    int cross;
+};
+
+static constexpr CapsuleGeometry MeasureCapsule(bool stacked, float scale, bool digits, bool vertical,
+                                               int gap, int thickness) {
+    const float growth = std::clamp((scale - kTrayFillScale) / (kMaxTrayScale - kTrayFillScale), 0.f, 1.f);
+    const float desired = stacked ? 28.f + 14.f * scale / kMaxTrayScale : 17.f + 17.f * growth;
+    const int icon = std::min(static_cast<int>(desired + .5f), std::max(17, thickness - 6));
+    const int extra = icon - 17;
+    digits = digits && !stacked;
+    const int length = CapsuleLength(digits, vertical, gap) + extra;
+    const int base = vertical ? (digits ? 54 : 36) : 26;
+    const int cross = std::min(thickness - (vertical ? 6 : 0), std::max(base, icon + (stacked ? 8 : 6)));
+    return {icon, length, cross};
+}
+
+static_assert(MeasureCapsule(false, 1.5f, true, false, 2, 48).length == 68);
+static_assert(MeasureCapsule(false, 3.f, true, false, 2, 48).length == 85);
+static_assert(MeasureCapsule(true, 3.f, true, false, 2, 48).length == 55);
+static_assert(MeasureCapsule(true, 3.f, false, false, 2, 30).icon == 24);
+static_assert(MeasureCapsule(false, 3.f, true, true, 2, 48).length == 56);
+
 static int PositionFor(const TaskbarWidget &w, const BatteryCapsule &item) {
     if (w.preview_position >= 0 && PreviewMatches(w, item)) return w.preview_position;
     switch (item.prefs.capsule_anchor) {
@@ -1186,12 +1213,16 @@ static RECT PlaceCapsules(TaskbarWidget &w, bool vertical, UINT dpi, LONG thickn
     RECT bounds = {};
     auto gaps = FreeSpace(w);
     const Span bar = AlongTaskbar(w.bar_rect, vertical);
-    LONG lengths[MAX_DEVICES] = {};
+    LONG lengths[MAX_DEVICES] = {}, crosses[MAX_DEVICES] = {};
     RECT cells[MAX_DEVICES] = {};
     bool placed[MAX_DEVICES] = {};
     for (size_t i = 0; i < w.count; ++i) {
-        const bool digits = !w.items[i].is_logo && w.items[i].prefs.capsule_numbers;
-        lengths[i] = MulDiv(CapsuleLength(digits, vertical, GapFor(w, w.items[i])), dpi, 96);
+        auto &item = w.items[i];
+        const auto size = MeasureCapsule(item.stacked, item.scale, !item.is_logo && item.prefs.capsule_numbers,
+                                         vertical, GapFor(w, item), MulDiv(thickness, 96, dpi));
+        item.icon_px = MulDiv(size.icon, dpi, 96);
+        lengths[i] = MulDiv(size.length, dpi, 96);
+        crosses[i] = std::min<LONG>(thickness, MulDiv(size.cross, dpi, 96));
     }
     const auto available = gaps;
     const char *moving_id = w.preview_position >= 0 ? w.preview_id : w.moving_id;
@@ -1222,9 +1253,7 @@ static RECT PlaceCapsules(TaskbarWidget &w, bool vertical, UINT dpi, LONG thickn
             for (size_t k = 0; k < n; ++k) {
                 size_t j = group[k];
                 placed[j] = true;
-                const auto &item = w.items[j];
-                LONG cross = vertical ? std::min<LONG>(MulDiv(item.is_logo || !item.prefs.capsule_numbers ? 36 : 54, dpi, 96),
-                                                        thickness - MulDiv(6, dpi, 96)) : MulDiv(26, dpi, 96);
+                const LONG cross = crosses[j];
                 LONG a = (vertical ? w.bar_rect.left : w.bar_rect.top) + (thickness - cross) / 2;
                 cells[j] = vertical ? RECT{a,start,a+cross,start+lengths[j]}
                                     : RECT{start,a,start+lengths[j],a+cross};
@@ -1306,7 +1335,7 @@ static constexpr float CompactMargin(float width, float icon, float text, int ga
 static_assert(CompactMargin(60, 17, 30, -6) == 6.f &&
               CompactMargin(60, 17, 23, -6) == 9.f);
 
-static bool DrawWidget(TaskbarWidget &widget, const RECT &bounds, int icon_px,
+static bool DrawWidget(TaskbarWidget &widget, const RECT &bounds,
                        size_t visible, UINT dpi, bool vertical) {
     if (!EnsureRenderResources(widget)) return false;
     SIZE size = { bounds.right - bounds.left, bounds.bottom - bounds.top };
@@ -1346,6 +1375,7 @@ static bool DrawWidget(TaskbarWidget &widget, const RECT &bounds, int icon_px,
             BatteryCapsule &item = widget.items[i];
             bool hovered = (static_cast<int>(i) == widget.hover_index);
             if (IsRectEmpty(&item.cell)) continue;
+            const int icon_px = item.icon_px;
             const bool ink_dark = ContentDark(widget, item);
             if (item.rendered_px != icon_px || item.rendered_dark != ink_dark) {
                 HICON sharp = RenderCapsuleIcon(item.device_id, icon_px, ink_dark, item.ink);
@@ -1372,7 +1402,7 @@ static bool DrawWidget(TaskbarWidget &widget, const RECT &bounds, int icon_px,
                 target->FillRectangle(MakeRect(x, y, x + width, y + height), brush.Get());
             } else {
                 int roundness = OptionFor(widget, item, DISP_ROUNDNESS, item.prefs.capsule_roundness);
-                float radius = std::min(width, height) * 0.005f * roundness;
+                float radius = std::min(width, height) * (item.stacked ? .0032f : .005f) * roundness;
                 brush->SetColor(hovered ? fill_hov : fill_idle);
                 target->FillRoundedRectangle(MakeRoundedRect(MakeRect(x, y, x + width, y + height), radius, radius), brush.Get());
                 if (hovered) {
@@ -1386,7 +1416,7 @@ static bool DrawWidget(TaskbarWidget &widget, const RECT &bounds, int icon_px,
             if (!item.is_logo && item.prefs.capsule_numbers) {
                 wchar_t value[12] = L"--";
                 if (item.percent >= 0) _snwprintf(value, ARRAYSIZE(value) - 1, L"%d%%", item.percent);
-                brush->SetColor(palette.text_primary);
+                brush->SetColor(DigitInk(item.prefs.digit_color, palette.text_primary));
                 const int gap = GapFor(widget, item);
                 const int offset = GapOffset(vertical, gap);
                 icon_left[i] = MulDiv(6, dpi, 96);
@@ -1406,8 +1436,9 @@ static bool DrawWidget(TaskbarWidget &widget, const RECT &bounds, int icon_px,
                         continue;
                     }
                 }
-                D2D1_RECT_F text_bounds = vertical ? MakeRect(x, y + 20 + offset, x + width, y + height - 1)
-                    : MakeRect(x + (item.icon ? 25.0f + offset : 0.0f), y, x + width - 4, y + height);
+                const float extra = icon_px * to_dip - 17.f;
+                D2D1_RECT_F text_bounds = vertical ? MakeRect(x, y + 20 + extra + offset, x + width, y + height - 1)
+                    : MakeRect(x + (item.icon ? 25.0f + extra + offset : 0.0f), y, x + width - 4, y + height);
                 target->DrawText(value, length, format, text_bounds, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
@@ -1415,6 +1446,7 @@ static bool DrawWidget(TaskbarWidget &widget, const RECT &bounds, int icon_px,
             for (size_t i = 0; i < visible; ++i) {
                 BatteryCapsule &item = widget.items[i];
                 if (IsRectEmpty(&item.cell)) continue;
+                const int icon_px = item.icon_px;
                 HICON icon = item.icon;
                 if (!icon) continue;
                 const bool digits = !item.is_logo && item.prefs.capsule_numbers;
@@ -1841,7 +1873,6 @@ static void RefreshWidget(TaskbarWidget &widget, bool notify_availability_change
         return;
     }
     size_t visible = widget.count;
-    int icon_px = MulDiv(17, dpi, 96);
     const bool repaint = widget.dirty || !widget.has_layout || widget.dpi != dpi ||
                          widget.vertical != vertical || widget.visible != visible ||
                          widget.motion_start || restoring;
@@ -1849,7 +1880,7 @@ static void RefreshWidget(TaskbarWidget &widget, bool notify_availability_change
     if (layout_changed) {
         const bool moved = !repaint && SetWindowPos(widget.window, nullptr, bounds.left, bounds.top, 0, 0,
             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
-        if (!moved && !DrawWidget(widget, bounds, icon_px, visible, dpi, vertical)) {
+        if (!moved && !DrawWidget(widget, bounds, visible, dpi, vertical)) {
             HideUnavailableWidget(widget, prev_available, notify_availability_change);
             return;
         }
@@ -1858,7 +1889,6 @@ static void RefreshWidget(TaskbarWidget &widget, bool notify_availability_change
         widget.vertical = vertical;
         widget.visible = visible;
         widget.gap = gap;
-        widget.icon_px = icon_px;
         widget.dirty = false;
     }
 
@@ -1886,8 +1916,7 @@ static void RefreshWidget(TaskbarWidget &widget, bool notify_availability_change
 
 static void RedrawWidgetNow(TaskbarWidget &widget) {
     if (!widget.window || !widget.has_layout || !widget.visible || widget.suspended_layout) return;
-    DrawWidget(widget, widget.bounds,
-               widget.icon_px, widget.visible, widget.dpi, widget.vertical);
+    DrawWidget(widget, widget.bounds, widget.visible, widget.dpi, widget.vertical);
     widget.dirty = false;
 }
 
@@ -2382,7 +2411,10 @@ static bool SyncWidget(TaskbarWidget &widget, const wchar_t *display,
         if (item.is_logo != is_logo || item.percent != percent) {
             changed = true;
         }
-        const auto p = DisplayFor(dev_id);
+        auto p = DisplayFor(dev_id);
+        const bool stacked = !is_logo && GetEffectiveDeviceStyle(GetState(), dev_id) == TRAY_STYLE_STACK;
+        const float scale = is_logo ? kDefaultTrayScale : GetEffectiveDeviceScale(GetState(), dev_id);
+        if (stacked) p.capsule_numbers = false;
         const auto &old = item.prefs;
         if (!strcmp(item.device_id, dev_id) && old.capsule_anchor != p.capsule_anchor)
             widget.preset_changed = true;
@@ -2397,11 +2429,14 @@ static bool SyncWidget(TaskbarWidget &widget, const wchar_t *display,
             old.capsule_transparency != p.capsule_transparency || old.theme_mode != p.theme_mode ||
             old.capsule_background != p.capsule_background || old.capsule_bold != p.capsule_bold ||
             old.capsule_roundness != p.capsule_roundness || old.capsule_anchor != p.capsule_anchor ||
-            old.capsule_position != p.capsule_position) {
+            old.capsule_position != p.capsule_position || old.digit_color != p.digit_color ||
+            item.stacked != stacked || item.scale != scale) {
             changed = true;
             item.rendered_px = 0;
         }
         if (old.capsule_gap != p.capsule_gap && p.capsule_numbers && !is_logo) changed = true;
+        item.stacked = stacked;
+        item.scale = scale;
         item.prefs = p;
         item.is_logo = is_logo;
         item.percent = percent;
@@ -2605,7 +2640,11 @@ static DropTarget DropAt(POINT pt) {
         target.tray = cursor >= full.end - MulDiv(100, GetWindowDpiSafe(bar), 96);
     const auto prefs = DisplayFor(drag.id);
     const int dpi = GetWindowDpiSafe(bar);
-    const LONG inset = MulDiv(4, dpi, 96) + MulDiv(CapsuleLength(prefs.capsule_numbers, vertical, prefs.capsule_gap), dpi, 96) / 2;
+    const int thickness = vertical ? r.right - r.left : r.bottom - r.top;
+    const auto size = MeasureCapsule(GetEffectiveDeviceStyle(GetState(), drag.id) == TRAY_STYLE_STACK,
+                                     GetEffectiveDeviceScale(GetState(), drag.id), prefs.capsule_numbers,
+                                     vertical, prefs.capsule_gap, MulDiv(thickness, 96, dpi));
+    const LONG inset = MulDiv(4, dpi, 96) + MulDiv(size.length, dpi, 96) / 2;
     const LONG length = std::max<LONG>(1, full.end - full.first - inset * 2);
     target.position = MulDiv(std::clamp(cursor - full.first - inset, 0L, length), kPositionScale, length);
     return target;

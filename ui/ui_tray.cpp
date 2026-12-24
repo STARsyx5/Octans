@@ -35,6 +35,7 @@ struct TraySlot {
     int sig_pwr = -1;
     int sig_low = -1;
     int sig_style = -1;
+    DigitColor sig_color = DIGIT_AUTO;
     int sig_size = -1;
     int sig_dark = -1;
     int sig_px = 0;
@@ -151,6 +152,119 @@ static void UnpremultiplyBgra(void *bits, int w, int h) {
     }
 }
 
+struct StackedGlyph {
+    float half_size;
+    float half_height;
+};
+
+static StackedGlyph MeasureStackedGlyph(octans_device_kind_t kind, float height, float half_width) {
+    float h_fac = 1.16f, w_fac = 0.88f;
+    switch (kind) {
+        case OCTANS_DEV_MOUSE:    h_fac = 2.10f; w_fac = 0.72f; break;
+        case OCTANS_DEV_KEYBOARD: h_fac = 1.38f; w_fac = 1.06f; break;
+        case OCTANS_DEV_HEADSET:  h_fac = 1.78f; w_fac = 0.99f; break;
+        case OCTANS_DEV_GAMEPAD:  h_fac = 1.52f; w_fac = 1.11f; break;
+        case OCTANS_DEV_EARBUDS:  h_fac = 1.92f; w_fac = 1.02f; break;
+        case OCTANS_DEV_SPEAKER:  h_fac = 1.785f; w_fac = 0.745f; break;
+        case OCTANS_DEV_STYLUS:   h_fac = 1.52f; w_fac = 0.65f; break;
+        default:                  h_fac = 1.16f; w_fac = 0.88f; break;
+    }
+    const float half_size = fminf(height / h_fac, half_width / w_fac);
+    return {half_size, half_size * h_fac * .5f};
+}
+
+/* Nova 数字使用 NovaTray 设计中的 Segoe UI 半粗体：16px 托盘下比界面衬线字体更宽、更易读。 */
+static bool CreateNovaDigitFormat(IDWriteFactory *dwrite, float font_size, ComPtr<IDWriteTextFormat> &out) {
+    if (!dwrite) return false;
+    FontsInit();
+    if (FAILED(dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, font_size, L"zh-CN", out.Put())) || !out) {
+        return CreateOctansTextFormat(dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, font_size,
+            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_FONT_STRETCH_NORMAL, false, out);
+    }
+    out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    return true;
+}
+
+static void DrawNovaIcon(ID2D1RenderTarget *target, const octans_device_view_t &device,
+                         const ThemePalette &palette, DigitColor color, float side, int samples, bool compact) {
+    const bool known = device.power_state != OCTANS_PWR_OFFLINE && device.battery_percent >= 0;
+    const bool muted = IsDeviceMuted(device);
+    const auto ink = muted ? palette.text_secondary : palette.text_primary;
+    auto accent = GetDeviceAccentColor(device, palette);
+    if (!palette.is_dark && known && !muted) {
+        if (device.power_state == OCTANS_PWR_CHARGING) accent = HexColor(0x0089D4);
+        else if (device.is_low_battery || device.battery_percent <= 10) accent = HexColor(0xE4404D);
+        else if (device.battery_percent <= 40) accent = HexColor(0xDA8300);
+        else accent = HexColor(0x0AA578);
+    }
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    const auto contour = muted ? ink : HexColor(palette.is_dark ? 0xE3E8F0 : 0x364152);
+    if (FAILED(target->CreateSolidColorBrush(contour, brush.Put()))) return;
+    const float center = side * .5f;
+    const float glyph_height = compact ? roundf(side * .41f / samples) * samples : side * .39f;
+    const float glyph_center = compact ? glyph_height * .5f : side * .22f;
+    const auto glyph = MeasureStackedGlyph(device.kind, glyph_height, side * .35f);
+    if (compact) {
+        auto stretch = MatrixIdentity();
+        stretch._11 = device.kind == OCTANS_DEV_MOUSE ? 1.25f : 1.1f;
+        stretch._31 = center * (1.f - stretch._11);
+        target->SetTransform(stretch);
+    }
+    DrawDeviceGlyph(g_tray.d2d_factory.Get(), target, brush.Get(), device.kind, center, glyph_center, glyph.half_size, compact);
+    if (compact) target->SetTransform(MatrixIdentity());
+    if (device.power_state == OCTANS_PWR_CHARGING) {
+        brush->SetColor(accent);
+        DrawLightningBolt(g_tray.d2d_factory.Get(), target, brush.Get(), side * .875f, glyph_center, side * .118f);
+    }
+
+    const float bar_height = fmaxf(1.f, roundf(side * (compact ? .08f : .06f) / samples)) * samples;
+    const float bottom = compact ? side : side - roundf(side * .035f / samples) * samples;
+    const float margin = compact ? static_cast<float>(samples) : roundf(side * .15f / samples) * samples;
+    auto bar = MakeRect(margin, bottom - bar_height, side - margin, bottom);
+    const float radius = bar_height * .5f;
+    brush->SetColor(palette.ring_track);
+    target->FillRoundedRectangle(MakeRoundedRect(bar, radius, radius), brush.Get());
+    if (known && device.battery_percent > 0) {
+        bar.right = bar.left + (bar.right - bar.left) * ClampF(device.battery_percent / 100.f, 0.f, 1.f);
+        const float tip = fminf(radius, (bar.right - bar.left) * .5f);
+        brush->SetColor(accent);
+        target->FillRoundedRectangle(MakeRoundedRect(bar, tip, tip), brush.Get());
+    }
+
+    wchar_t value[8] = L"--";
+    if (known) _snwprintf(value, 7, compact ? L"%d" : L"%d%%", static_cast<int>(device.battery_percent));
+    const auto length = static_cast<UINT32>(wcslen(value));
+    const float font_size = side * (compact ? .68f : .44f);
+    ComPtr<IDWriteTextFormat> format;
+    ComPtr<IDWriteTextLayout> layout;
+    auto *factory = g_tray.dwrite_factory.Get();
+    if (!CreateNovaDigitFormat(factory, font_size, format) ||
+        FAILED(factory->CreateTextLayout(value, length, format.Get(), side * 2, side, layout.Put()))) return;
+    if (known && !compact) layout->SetFontSize(font_size * .76f, {length - 1, 1});
+    DWRITE_OVERHANG_METRICS bounds = {};
+    if (FAILED(layout->GetOverhangMetrics(&bounds))) return;
+    const float width = side * 2 + bounds.left + bounds.right;
+    const float height = side + bounds.top + bounds.bottom;
+    if (width <= 0 || height <= 0) return;
+    const float digit_height = compact ? bar.top - glyph_height - 2.f * samples : side * .31f;
+    const float digit_center = compact ? (bar.top + glyph_height) * .5f : side * .65f;
+    const float fit_y = fminf(1.f, digit_height / height);
+    const float fit_x = fminf(fit_y, side * .96f / width);
+    brush->SetColor(DigitInk(color, ink));
+    auto transform = MatrixIdentity();
+    transform._11 = fit_x;
+    transform._22 = compact ? fit_y : fit_x;
+    transform._31 = center - (width * .5f - bounds.left) * transform._11;
+    transform._32 = digit_center - (height * .5f - bounds.top) * transform._22;
+    target->SetTransform(transform);
+    target->DrawTextLayout(MakePt(0, 0), layout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+    target->SetTransform(MatrixIdentity());
+}
+
 /* Render maximum-radius transparent-interior crisp anti-aliased D2D tray icon -> HICON.
  * Supports:
  *   - TRAY_STYLE_RING_GLYPH  : Full-bleed circular battery ring + centered panel-style white device icon
@@ -161,17 +275,20 @@ static HICON RenderTrayIcon(
     float tray_scale,
     int icon_px,
     bool tb_dark,
+    DigitColor digit_color,
+    bool notification,
     int samples = 1,
     CapsuleInk *ink = nullptr
 ) {
-    const bool needs_digits = dev && (style == TRAY_STYLE_PULSAR || style == TRAY_STYLE_QUASAR);
+    const bool stacked = style == TRAY_STYLE_STACK;
+    const bool needs_digits = dev && (stacked || style == TRAY_STYLE_PULSAR || style == TRAY_STYLE_QUASAR);
     if (!EnsureTrayFactories(needs_digits)) return nullptr;
     if (icon_px < 16) icon_px = 16;
     constexpr int max_px = 128;
     if (icon_px > max_px) icon_px = max_px;
     float s = ClampF(tray_scale, 0.0f, kMaxTrayScale);
     float s01 = ClampF(s, 0.0f, 1.0f);
-    float s_extra = ClampF((s - 1.0f) / (kMaxTrayScale - 1.0f), 0.0f, 1.0f);
+    float s_extra = ClampF((s - 1.0f) / (kTrayFillScale - 1.0f), 0.0f, 1.0f);
 
     ThemePalette pal = GetThemePalette(tb_dark);
 
@@ -490,7 +607,7 @@ static HICON RenderTrayIcon(
                 rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 rt->Clear(MakeColor(0.0f, 0.0f, 0.0f, 0.0f));
                 ComPtr<ID2D1SolidColorBrush> num_brush;
-                rt->CreateSolidColorBrush(num_col, num_brush.Put());
+                rt->CreateSolidColorBrush(DigitInk(digit_color, num_col), num_brush.Put());
                 if (num_brush) {
                     if (has_layout) {
                         float emb = sz * 0.011f;
@@ -515,6 +632,8 @@ static HICON RenderTrayIcon(
                         fg[c] = static_cast<uint8_t>(v > 255u ? 255u : v);
                     }
                 }
+            } else if (stacked && g_tray.dwrite_factory) {
+                DrawNovaIcon(rt.Get(), *dev, pal, digit_color, sz, samples, notification);
             } else if (style == TRAY_STYLE_PULSAR && g_tray.dwrite_factory) {
                 /* =====================================================================
                  * SCHEME 3 (Pulsar): Clean stacked 1:1 top device icon + 1:1 bottom
@@ -553,7 +672,7 @@ static HICON RenderTrayIcon(
 
                 ComPtr<ID2D1SolidColorBrush> ink_brush, num_brush;
                 rt->CreateSolidColorBrush(glyph_ink, ink_brush.Put());
-                rt->CreateSolidColorBrush(num_col, num_brush.Put());
+                rt->CreateSolidColorBrush(DigitInk(digit_color, num_col), num_brush.Put());
 
                 float top_pad = (s01 <= 0.50f)
                     ? LerpF(sz * 0.065f, sz * 0.015f, s01 * 2.0f)
@@ -570,23 +689,10 @@ static HICON RenderTrayIcon(
                     : LerpF(sz * 0.050f, sz * 0.036f, s01);
                 if (gap_px < 1.25f) gap_px = 1.25f;
                 float unit_h = sz - top_pad - bot_pad;
-                float target_icon_h = (unit_h - gap_px) * 0.57f;
-
-                float h_fac = 1.16f, w_fac = 0.88f;
-                switch (dev->kind) {
-                    case OCTANS_DEV_MOUSE:    h_fac = 2.10f; w_fac = 0.72f; break;
-                    case OCTANS_DEV_KEYBOARD: h_fac = 1.38f; w_fac = 1.06f; break;
-                    case OCTANS_DEV_HEADSET:  h_fac = 1.78f; w_fac = 0.99f; break;
-                    case OCTANS_DEV_GAMEPAD:  h_fac = 1.52f; w_fac = 1.11f; break;
-                    case OCTANS_DEV_EARBUDS:  h_fac = 1.92f; w_fac = 1.02f; break;
-                    case OCTANS_DEV_SPEAKER:  h_fac = 1.785f; w_fac = 0.745f; break;
-                    case OCTANS_DEV_STYLUS:   h_fac = 1.52f; w_fac = 0.65f; break;
-                    default:                  h_fac = 1.16f; w_fac = 0.88f; break;
-                }
-                float g_half = target_icon_h / h_fac;
-                float max_w_half = sz * 0.485f;
-                if (g_half * w_fac > max_w_half) g_half = max_w_half / w_fac;
-                float visual_half_h = (g_half * h_fac) * 0.5f;
+                float target_icon_h = (unit_h - gap_px) * .57f;
+                const auto glyph = MeasureStackedGlyph(dev->kind, target_icon_h, sz * .485f);
+                const float g_half = glyph.half_size;
+                const float visual_half_h = glyph.half_height;
                 float g_cy = top_pad + visual_half_h;
                 float icon_bottom = g_cy + visual_half_h;
 
@@ -849,7 +955,8 @@ static HICON RenderTrayIcon(
         color_bmp = reduced;
         bits = small;
         icon_px = out;
-    } else {
+    }
+    if (notification || samples == 1) {
         UnpremultiplyBgra(bits, icon_px, icon_px);
     }
 
@@ -878,6 +985,12 @@ static HICON RenderTrayIcon(
     return icon;
 }
 
+static HICON RenderNotificationIcon(const octans_device_view_t *device, TrayStyle style, float scale,
+                                    int side, bool dark, DigitColor color) {
+    const int samples = device && style == TRAY_STYLE_STACK && side <= 42 ? 3 : 1;
+    return RenderTrayIcon(device, style, scale, side * samples, dark, color, true, samples);
+}
+
 HICON RenderCapsuleIcon(const char *id, int px, bool dark, CapsuleInk &ink) {
     const auto &st = GetState();
     const octans_device_view_t *dev = nullptr;
@@ -887,7 +1000,8 @@ HICON RenderCapsuleIcon(const char *id, int px, bool dark, CapsuleInk &ink) {
     if (id[0] && !dev) return nullptr;
     const int samples = px <= 42 ? 3 : px <= 64 ? 2 : 1;
     return RenderTrayIcon(dev, dev ? GetEffectiveDeviceStyle(st, id) : st.tray_style,
-                          dev ? GetEffectiveDeviceScale(st, id) : st.tray_scale, px * samples, dark, samples, &ink);
+                          dev ? GetEffectiveDeviceScale(st, id) : st.tray_scale, px * samples, dark,
+                          DisplayFor(id).digit_color, false, samples, &ink);
 }
 
 static void FormatSingleDeviceLine(const octans_device_view_t &d, wchar_t *line, size_t cap, bool prefix_newline) {
@@ -1001,6 +1115,7 @@ static bool EnsureTraySlotIcon(
     int k_pwr   = dev ? static_cast<int>(dev->power_state) : -1;
     int k_low   = dev ? static_cast<int>(dev->is_low_battery) : -1;
     int k_style = static_cast<int>(style);
+    const auto color = dev && style >= TRAY_STYLE_PULSAR ? DisplayFor(dev->id).digit_color : DIGIT_AUTO;
     int k_size  = static_cast<int>(roundf(ClampF(tray_scale, 0.0f, kMaxTrayScale) * 100.0f));
     int k_dark  = tb_dark ? 1 : 0;
     if (style == TRAY_STYLE_NEBULA && dev) k_dark += 2 * NebulaInkStep(dev->id);
@@ -1008,7 +1123,7 @@ static bool EnsureTraySlotIcon(
     bool icon_dirty = (!slot.hicon ||
                        slot.sig_kind != k_kind || slot.sig_pct != k_pct ||
                        slot.sig_pwr != k_pwr || slot.sig_low != k_low ||
-                       slot.sig_style != k_style || slot.sig_size != k_size ||
+                       slot.sig_style != k_style || slot.sig_size != k_size || slot.sig_color != color ||
                        slot.sig_dark != k_dark || slot.sig_px != icon_px);
 
     if (device_id) {
@@ -1019,7 +1134,7 @@ static bool EnsureTraySlotIcon(
     }
 
     if (icon_dirty) {
-        HICON new_icon = RenderTrayIcon(dev, style, tray_scale, icon_px, tb_dark);
+        HICON new_icon = RenderNotificationIcon(dev, style, tray_scale, icon_px, tb_dark, color);
         // Tray-only mode has no capsule idle timer. Coalesce actual icon changes,
         // never unchanged background polls. The host checks for visible dialogs.
         if (!IsTaskbarBatteryActive() && !GetState().modal_open) ScheduleIdleCleanup();
@@ -1031,6 +1146,7 @@ static bool EnsureTraySlotIcon(
             slot.sig_pwr = k_pwr;
             slot.sig_low = k_low;
             slot.sig_style = k_style;
+            slot.sig_color = color;
             slot.sig_size = k_size;
             slot.sig_dark = k_dark;
             slot.sig_px = icon_px;
@@ -1318,6 +1434,8 @@ void TraySyncAll(
     wchar_t tips[MAX_DEVICES][128] = {};
     TaskbarBatteryView taskbar_items[MAX_DEVICES] = {};
     BatteryDisplayMode modes[MAX_DEVICES] = {};
+    const int native_px = GetSystemMetricsDpiSafe(SM_CXSMICON, dpi);
+    int device_px[MAX_DEVICES] = {};
     bool dirty[MAX_DEVICES] = {};
     bool device_dark[MAX_DEVICES] = {};
     const bool system_dark = st.theme_mode == THEME_MODE_SYSTEM ? tb_dark : SystemTaskbarDarkMode();
@@ -1328,8 +1446,10 @@ void TraySyncAll(
         const auto prefs = DisplayFor(dev.id);
         modes[s] = prefs.display_mode;
         device_dark[s] = prefs.theme_mode == THEME_MODE_SYSTEM ? system_dark : prefs.theme_mode == THEME_MODE_DARK;
-        dirty[s] = EnsureTraySlotIcon(s, dev.id, &dev, GetEffectiveDeviceStyle(st, dev.id),
-                                      GetEffectiveDeviceScale(st, dev.id), icon_px, device_dark[s]);
+        const auto device_style = GetEffectiveDeviceStyle(st, dev.id);
+        device_px[s] = device_style == TRAY_STYLE_STACK && native_px >= 16 ? native_px : icon_px;
+        dirty[s] = EnsureTraySlotIcon(s, dev.id, &dev, device_style,
+                                      GetEffectiveDeviceScale(st, dev.id), device_px[s], device_dark[s]);
         if (WantsCapsule(modes[s], st.hide_sleeping_capsules, dev.power_state))
             taskbar_items[on_bar++] = {g_tray.slots[s].hicon, &dev, tips[s]};
     }
@@ -1345,7 +1465,7 @@ void TraySyncAll(
             DetachTraySlotFromShell(s);
         } else {
             UpsertTraySlot(s, dev.id, &dev, tips[s], GetEffectiveDeviceStyle(st, dev.id),
-                           GetEffectiveDeviceScale(st, dev.id), icon_px, device_dark[s], dirty[s]);
+                           GetEffectiveDeviceScale(st, dev.id), device_px[s], device_dark[s], dirty[s]);
             failed |= !g_tray.slots[s].active;
         }
     }

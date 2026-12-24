@@ -67,8 +67,28 @@ enum TrayStyle : uint8_t {
     TRAY_STYLE_OCTANS = 0, /* Scheme 1 (Default): Liquid silhouette fill with 3-stop gradient (+ flowing wave in panel) */
     TRAY_STYLE_NEBULA = 1, /* Scheme 2: Classic circular battery ring + sleek outline icons */
     TRAY_STYLE_PULSAR = 2, /* Scheme 3: 12-segment precision dial (panel) + stacked icon & battery number (tray) */
-    TRAY_STYLE_QUASAR = 3  /* Scheme 4: 12-segment precision dial (panel) + hollow outline with centered hero digits (tray) */
+    TRAY_STYLE_QUASAR = 3,
+    TRAY_STYLE_STACK = 4,
+    TRAY_STYLE_COUNT
 };
+
+enum DigitColor : uint8_t {
+    DIGIT_AUTO, DIGIT_WHITE, DIGIT_BLACK, DIGIT_BLUE, DIGIT_YELLOW, DIGIT_COLOR_COUNT
+};
+
+constexpr DigitColor ParseDigitColor(unsigned value) {
+    return value < DIGIT_COLOR_COUNT ? static_cast<DigitColor>(value) : DIGIT_AUTO;
+}
+
+inline D2D1_COLOR_F DigitInk(DigitColor color, D2D1_COLOR_F fallback) {
+    switch (color) {
+        case DIGIT_WHITE: return {1, 1, 1, 1};
+        case DIGIT_BLACK: return {0, 0, 0, 1};
+        case DIGIT_BLUE: return {0.18f, 0.69f, 1, 1};
+        case DIGIT_YELLOW: return {1, 0.83f, 0.2f, 1};
+        default: return fallback;
+    }
+}
 
 enum UiLanguage : uint8_t {
     UI_LANG_ZH_CN = 0,
@@ -81,7 +101,7 @@ enum UiLanguage : uint8_t {
 };
 
 constexpr float DeviceMenuWidth = 252.f;
-constexpr float GlobalMenuWidth = 220.f;
+constexpr float GlobalMenuWidth = 252.f;
 
 enum MenuMode : uint8_t {
     MENU_MODE_TRAY          = 0, /* Right-click on taskbar tray icon: full menu */
@@ -90,10 +110,10 @@ enum MenuMode : uint8_t {
     MENU_MODE_TASKBAR       = 3  /* Same menu as tray, with a capsule scan target */
 };
 
-/* Continuous tray scale in [0.0f .. 1.50f]:
- *   0.00 = 小巧, 0.25 = 紧凑, 0.50 = 标准(默认), 0.75 = 大号, 1.00 = 超大, 1.50 = 极大 */
 static constexpr float kDefaultTrayScale = 0.50f;
-static constexpr float kMaxTrayScale     = 1.50f;
+static constexpr float kMaxTrayScale = 3.0f;
+static constexpr float kTrayFillScale = 1.50f;
+static constexpr int kTrayScaleTicks = static_cast<int>(kMaxTrayScale * 4);
 
 static constexpr int kDefaultLowBatteryAlertPct = 10;
 static constexpr int kMinAlertPct               = 1;
@@ -338,6 +358,7 @@ struct DisplayPrefs {
     int capsule_position = 1000000; // millionths of full taskbar travel
     bool capsule_numbers = true;
     bool capsule_bold = false;
+    DigitColor digit_color = DIGIT_AUTO;
     bool capsule_background = true;
     int capsule_gap = kDefaultCapsuleGap;
     int capsule_roundness = 100;
@@ -351,7 +372,8 @@ enum DisplayField : unsigned {
     DISP_MODE = 1, DISP_SCREEN = 2, DISP_POSITION = 4, DISP_NUMBERS = 8,
     DISP_BOLD = 16, DISP_BACKGROUND = 32, DISP_ROUNDNESS = 64, DISP_TRANSPARENCY = 128,
     DISP_THEME = 256, DISP_INK = 512, DISP_POLL = 1024, DISP_GAP = 2048,
-    DISP_ALL = 1023 | DISP_GAP // Poll intervals are stored separately.
+    DISP_DIGIT_COLOR = 4096,
+    DISP_ALL = 1023 | DISP_GAP | DISP_DIGIT_COLOR // Poll intervals are stored separately.
 };
 
 struct DeviceDisplay {
@@ -436,7 +458,7 @@ struct UiState : DisplayPrefs {
     /* Per-device tray/panel style overrides persisted under [DeviceStyles] in config.ini. */
     struct DeviceStyleOverride {
         char id[64];
-        uint8_t style; /* TrayStyle (0..2) */
+        uint8_t style;
     };
     DeviceStyleOverride style_overrides[MAX_DEVICES] = {};
     size_t style_override_count = 0;

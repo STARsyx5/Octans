@@ -115,6 +115,7 @@ static constexpr void CopyDisplayFields(DisplayPrefs &dst, const DisplayPrefs &s
     if (mask & DISP_GAP) dst.capsule_gap = src.capsule_gap;
     if (mask & DISP_NUMBERS) dst.capsule_numbers = src.capsule_numbers;
     if (mask & DISP_BOLD) dst.capsule_bold = src.capsule_bold;
+    if (mask & DISP_DIGIT_COLOR) dst.digit_color = src.digit_color;
     if (mask & DISP_BACKGROUND) dst.capsule_background = src.capsule_background;
     if (mask & DISP_ROUNDNESS) dst.capsule_roundness = src.capsule_roundness;
 }
@@ -126,16 +127,18 @@ static constexpr bool CheckDisplayOverrides() {
     local.capsule_position = 345678;
     local.capsule_gap = 0;
     local.capsule_bold = true;
+    local.digit_color = DIGIT_WHITE;
     local.capsule_numbers = false;
     local.taskbar_display[0] = L'B';
     global.capsule_roundness = 25;
     // A global bold change removes only the weight override.
-    unsigned fields = DISP_MODE | DISP_POSITION | DISP_BOLD | DISP_NUMBERS | DISP_SCREEN | DISP_GAP;
+    unsigned fields = DISP_MODE | DISP_POSITION | DISP_BOLD | DISP_NUMBERS | DISP_SCREEN | DISP_GAP | DISP_DIGIT_COLOR;
     DisplayPrefs effective = global;
     CopyDisplayFields(effective, local, fields & ~DISP_BOLD);
     return effective.display_mode == DISPLAY_MODE_TASKBAR_ONLY && effective.taskbar_display[0] == L'B' &&
            effective.capsule_position == 345678 && effective.capsule_anchor == ANCHOR_CUSTOM &&
            !effective.capsule_bold && !effective.capsule_numbers && effective.capsule_roundness == 25 &&
+           effective.digit_color == DIGIT_WHITE && global.digit_color == DIGIT_AUTO &&
            effective.capsule_gap == 0 && global.capsule_gap == kDefaultCapsuleGap &&
            global.display_mode == DISPLAY_MODE_TRAY_ONLY && global.capsule_numbers;
 }
@@ -191,9 +194,11 @@ static void StoreDisplay(const DeviceDisplay &entry) {
     const unsigned display_mask = entry.mask & DISP_ALL;
     wchar_t gap[8] = {};
     if (display_mask & DISP_GAP) _snwprintf(gap, 7, L"%d,", p.capsule_gap);
-    _snwprintf(value, 159, L"%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%ls%ls", display_mask,
+    wchar_t color[8] = {};
+    if (display_mask & DISP_DIGIT_COLOR) _snwprintf(color, 7, L"%u,", static_cast<unsigned>(p.digit_color));
+    _snwprintf(value, 159, L"%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%ls%ls%ls", display_mask,
         static_cast<int>(p.display_mode), p.capsule_anchor, p.capsule_position, p.capsule_numbers,
-        p.capsule_bold, p.capsule_background, p.capsule_roundness, p.capsule_transparency, p.theme_mode, p.nebula_white, gap, p.taskbar_display);
+        p.capsule_bold, p.capsule_background, p.capsule_roundness, p.capsule_transparency, p.theme_mode, p.nebula_white, gap, color, p.taskbar_display);
     WritePrivateProfileStringW(L"DeviceDisplay", key, display_mask ? value : nullptr, ini);
 }
 
@@ -208,16 +213,23 @@ static void LoadDeviceDisplays(const wchar_t *ini) {
         *data++ = 0;
         char id[64] = {};
         if (!WideCharToMultiByte(CP_UTF8, 0, row, -1, id, sizeof(id), nullptr, nullptr)) continue;
-        // Eight (v2.1.8) or eleven integers, optional gap, then the display name.
         int v[12] = {};
         bool valid = true;
         size_t fields = 0;
         for (int &n : v) {
-            if ((fields == 8 || fields == 11) && !wcschr(data, L',')) break;
+            if (fields == 8 && !wcschr(data, L',')) break;
+            if (fields == 11 && !(v[0] & DISP_GAP)) break;
             ++fields;
             wchar_t *end = nullptr;
             n = wcstol(data, &end, 10);
             if (end == data || *end != L',' || (n < 0 && fields != 12)) { valid = false; break; }
+            data = end + 1;
+        }
+        unsigned color = DIGIT_AUTO;
+        if (valid && (v[0] & DISP_DIGIT_COLOR)) {
+            wchar_t *end = nullptr;
+            color = wcstoul(data, &end, 10);
+            if (end == data || *end != L',') continue;
             data = end + 1;
         }
         if (!valid || v[8] > 100 || v[9] > 2 || v[10] > 1 || !v[0] || (v[0] & ~DISP_ALL) || v[1] > 2 || v[3] > kPositionScale ||
@@ -231,6 +243,7 @@ static void LoadDeviceDisplays(const wchar_t *ini) {
         p.capsule_position = v[3];
         p.capsule_numbers = v[4] != 0;
         p.capsule_bold = v[5] != 0;
+        p.digit_color = ParseDigitColor(color);
         p.capsule_background = v[6] != 0;
         p.capsule_roundness = v[7];
         p.capsule_transparency = v[8];
@@ -268,10 +281,8 @@ static void LoadUiConfig() {
     g_state.poll_interval_seconds = poll_interval_seconds;
 
     int style_v = static_cast<int>(GetPrivateProfileIntW(L"UI", L"TrayStyle", 0, ini));
-    if (style_v == 1) g_state.tray_style = TRAY_STYLE_NEBULA;
-    else if (style_v == 2) g_state.tray_style = TRAY_STYLE_PULSAR;
-    else if (style_v == 3) g_state.tray_style = TRAY_STYLE_QUASAR;
-    else g_state.tray_style = TRAY_STYLE_OCTANS;
+    g_state.tray_style = style_v >= 0 && style_v < TRAY_STYLE_COUNT
+        ? static_cast<TrayStyle>(style_v) : TRAY_STYLE_OCTANS;
 
     int scale_pct = static_cast<int>(GetPrivateProfileIntW(L"UI", L"TrayScalePct", 50, ini));
     g_state.tray_scale = ClampF(static_cast<float>(scale_pct) / 100.0f, 0.0f, kMaxTrayScale);
@@ -304,6 +315,7 @@ static void LoadUiConfig() {
     g_state.capsule_numbers = GetPrivateProfileIntW(L"UI", L"CapsuleNumbers", 1, ini) != 0;
     const int gap = static_cast<int>(GetPrivateProfileIntW(L"UI", L"CapsuleGap", kDefaultCapsuleGap, ini));
     g_state.capsule_gap = gap >= kMinCapsuleGap && gap <= kMaxCapsuleGap ? gap : kDefaultCapsuleGap;
+    g_state.digit_color = ParseDigitColor(GetPrivateProfileIntW(L"UI", L"DigitColor", DIGIT_AUTO, ini));
     g_state.capsule_bold = GetPrivateProfileIntW(L"UI", L"CapsuleBold", 0, ini) != 0;
     g_state.capsule_background = GetPrivateProfileIntW(L"UI", L"CapsuleBackground", 1, ini) != 0;
     const int roundness = static_cast<int>(GetPrivateProfileIntW(L"UI", L"CapsuleRoundness", 100, ini));
@@ -415,7 +427,7 @@ static void LoadUiConfig() {
             const wchar_t *eq = wcschr(p, L'=');
             if (eq && eq > p && eq[1] != L'\0') {
                 int sv = _wtoi(eq + 1);
-                if (sv >= 0 && sv <= 3) {
+                if (sv >= 0 && sv < TRAY_STYLE_COUNT) {
                     wchar_t wid[64] = {};
                     size_t wlen = static_cast<size_t>(eq - p);
                     if (wlen >= 64) wlen = 63;
@@ -447,7 +459,7 @@ static void LoadUiConfig() {
             const wchar_t *eq = wcschr(p, L'=');
             if (eq && eq > p && eq[1] != L'\0') {
                 int spct = _wtoi(eq + 1);
-                if (spct >= 0 && spct <= 150) {
+                if (spct >= 0 && spct <= static_cast<int>(kMaxTrayScale * 100)) {
                     wchar_t wid[64] = {};
                     size_t wlen = static_cast<size_t>(eq - p);
                     if (wlen >= 64) wlen = 63;
@@ -540,6 +552,8 @@ static void SaveUiConfig() {
     WritePrivateProfileStringW(L"UI", L"CapsulePosition", buf, ini);
     WritePrivateProfileStringW(L"UI", L"HideSleepingCapsules", g_state.hide_sleeping_capsules ? L"1" : L"0", ini);
     WritePrivateProfileStringW(L"UI", L"CapsuleNumbers", g_state.capsule_numbers ? L"1" : L"0", ini);
+    _snwprintf(buf, 31, L"%u", static_cast<unsigned>(g_state.digit_color));
+    WritePrivateProfileStringW(L"UI", L"DigitColor", buf, ini);
     WritePrivateProfileStringW(L"UI", L"CapsuleBold", g_state.capsule_bold ? L"1" : L"0", ini);
     WritePrivateProfileStringW(L"UI", L"CapsuleBackground", g_state.capsule_background ? L"1" : L"0", ini);
     _snwprintf(buf, 31, L"%d", g_state.capsule_gap);
@@ -641,11 +655,8 @@ TrayStyle GetEffectiveDeviceStyle(const UiState &st, const char *device_id) {
     if (device_id && device_id[0]) {
         for (size_t i = 0; i < st.style_override_count && i < MAX_DEVICES; ++i) {
             if (strcmp(st.style_overrides[i].id, device_id) == 0) {
-                uint8_t s = st.style_overrides[i].style;
-                if (s == 1) return TRAY_STYLE_NEBULA;
-                if (s == 2) return TRAY_STYLE_PULSAR;
-                if (s == 3) return TRAY_STYLE_QUASAR;
-                return TRAY_STYLE_OCTANS;
+                const auto style = st.style_overrides[i].style;
+                return style < TRAY_STYLE_COUNT ? static_cast<TrayStyle>(style) : TRAY_STYLE_OCTANS;
             }
         }
     }
@@ -1189,7 +1200,7 @@ void ActionSetDeviceStyle(const char *device_id, int style_or_reset) {
         }
     }
 
-    if (style_or_reset < 0 || style_or_reset > 3) {
+    if (style_or_reset < 0 || style_or_reset >= TRAY_STYLE_COUNT) {
         if (found >= 0) {
             for (size_t j = static_cast<size_t>(found); j + 1 < g_state.style_override_count; ++j) {
                 g_state.style_overrides[j] = g_state.style_overrides[j + 1];
@@ -1214,7 +1225,7 @@ void ActionSetDeviceStyle(const char *device_id, int style_or_reset) {
         wchar_t wid[64] = {};
         MultiByteToWideChar(CP_UTF8, 0, device_id, -1, wid, 64);
         if (wid[0]) {
-            if (style_or_reset < 0 || style_or_reset > 3) {
+            if (style_or_reset < 0 || style_or_reset >= TRAY_STYLE_COUNT) {
                 WritePrivateProfileStringW(L"DeviceStyles", wid, nullptr, ini);
             } else {
                 wchar_t vbuf[16] = {};
